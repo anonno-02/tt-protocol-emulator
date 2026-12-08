@@ -16,8 +16,10 @@ module tt_um_top_ggly_frvr (
     input  wire       rst_n     // reset_n - low to reset
 );
 
-    wire ack, run, tx_out, tx_oe;
-    wire [23:0] instruction;
+    wire ack, run, tx_out, tx_oe, write_en;
+    wire [3:0] write_addr;
+    wire [4:0] program_length;
+    wire [23:0] write_data;
 
     vicarius_loader loader (
         .clk(clk),
@@ -25,15 +27,21 @@ module tt_um_top_ggly_frvr (
         .data(ui_in[3:0]),
         .req(ui_in[4]),
         .ack(ack),
-        .instruction(instruction),
+        .write_en(write_en),
+        .write_addr(write_addr),
+        .write_data(write_data),
+        .program_length(program_length),
         .run(run)
     );
 
     vicarius_engine engine (
         .clk(clk),
         .rst_n(rst_n),
+        .write_en(write_en),
+        .write_addr(write_addr),
+        .write_data(write_data),
+        .program_length(program_length),
         .run(run),
-        .instruction(instruction),
         .tx_out(tx_out),
         .tx_oe(tx_oe)
     );
