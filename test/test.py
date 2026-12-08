@@ -3,38 +3,52 @@
 
 import cocotb
 from cocotb.clock import Clock
-from cocotb.triggers import ClockCycles
+from cocotb.triggers import ClockCycles, FallingEdge
 
 
 @cocotb.test()
-async def test_project(dut):
-    dut._log.info("Start")
-
-    # Set the clock period to 10 us (100 KHz)
-    clock = Clock(dut.clk, 10, unit="us")
-    cocotb.start_soon(clock.start())
-
-    # Reset
-    dut._log.info("Reset")
+async def test_uploaded_instruction(dut):
     dut.ena.value = 1
+    dut.rst_n.value = 0
     dut.ui_in.value = 0
     dut.uio_in.value = 0
-    dut.rst_n.value = 0
-    await ClockCycles(dut.clk, 10)
-    dut.rst_n.value = 1
+    cocotb.start_soon(Clock(dut.clk, 50, unit="ns").start())
 
-    dut._log.info("Test project behavior")
+    request = 0
 
-    # Set the input values you want to test
-    dut.ui_in.value = 20
-    dut.uio_in.value = 30
+    async def send_nibble(data):
+        nonlocal request
+        await FallingEdge(dut.clk)
+        dut.ui_in.value = (request << 4) | data
 
-    # Wait for one clock cycle to see the output values
-    await ClockCycles(dut.clk, 1)
+        await FallingEdge(dut.clk)
+        request ^= 1
+        dut.ui_in.value = (request << 4) | data
 
-    # The following assersion is just an example of how to check the output values.
-    # Change it to match the actual expected output of your module:
-    assert dut.uo_out.value == 50
+        for _ in range(8):
+            await FallingEdge(dut.clk)
+            if (int(dut.uo_out.value) & 1) == request:
+                return
 
-    # Keep testing the module by changing the input values, waiting for
-    # one or more clock cycles, and asserting the expected output values.
+        raise AssertionError(f"No ACK for nibble {data:X}")
+
+    for word, level in [(0x110000, 1), (0x100000, 0)]:
+        await FallingEdge(dut.clk)
+        dut.rst_n.value = 0
+        dut.ui_in.value = 0
+        request = 0
+
+        await ClockCycles(dut.clk, 3)
+        await FallingEdge(dut.clk)
+        assert int(dut.uio_oe.value) == 0
+        dut.rst_n.value = 1
+
+        for shift in range(0, 24, 4):
+            await send_nibble((word >> shift) & 0xF)
+            assert int(dut.uio_oe.value) == 0
+
+        await send_nibble(0xA)
+        await ClockCycles(dut.clk, 2)
+        await FallingEdge(dut.clk)
+        assert int(dut.uio_oe.value) == 1
+        assert int(dut.uio_out.value) == level
