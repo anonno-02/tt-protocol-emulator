@@ -9,12 +9,10 @@ You can also include images in this folder and reference them in the markdown. E
 
 ## How it works
 
-Explain how your project works
+The starter circuit adds two 8-bit inputs, `ui_in` and `uio_in`, and puts the
+result on the 8-bit output `uo_out`.
 
 ## How to test
 
-Explain how to use your project
-
-## External hardware
-
-List external hardware used in your project (e.g. PMOD, LED display, etc), if any
+Run the `test` workflow in GitHub Actions. The simulation sets `ui_in` to `20`
+and `uio_in` to `30`. The test passes if `uo_out` reads `50` after one clock cycle.
