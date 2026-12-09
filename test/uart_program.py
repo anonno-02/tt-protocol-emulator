@@ -1,4 +1,4 @@
-"""Encode timed pin instructions and Vicarius loader frames."""
+"""Encode Vicarius pin instructions and loader frames."""
 
 import argparse
 
@@ -10,6 +10,18 @@ def drive(level, clocks):
     if level not in (0, 1) or not 1 <= clocks <= 0xFFFF:
         raise ValueError("DRIVE requires level 0 or 1 and 1–65535 clocks")
     return 0x100000 | (level << 16) | clocks
+
+
+def open_drain(pull_low, clocks):
+    if pull_low not in (0, 1) or not 1 <= clocks <= 0xFFFF:
+        raise ValueError("OPEN_DRAIN requires pull_low 0 or 1 and 1–65535 clocks")
+    return 0x200000 | (pull_low << 16) | clocks
+
+
+def branch_pin(pin, level, target):
+    if pin not in (0, 1) or level not in (0, 1) or not 0 <= target < 16:
+        raise ValueError("BRANCH_PIN requires pin and level 0 or 1 and a target address 0–15")
+    return 0x300000 | (pin << 17) | (level << 16) | target
 
 
 def uart_tx(byte):

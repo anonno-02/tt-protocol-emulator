@@ -5,7 +5,7 @@ import cocotb
 from cocotb.clock import Clock
 from cocotb.triggers import ClockCycles, FallingEdge
 
-from uart_program import HALT, drive, uart_tx, upload_nibbles
+from uart_program import HALT, branch_pin, drive, open_drain, uart_tx, upload_nibbles
 
 
 class LoaderHost:
@@ -42,13 +42,15 @@ class LoaderHost:
                 return
         raise AssertionError(f"No ACK for nibble {nibble:X}")
 
-    async def upload(self, program):
+    async def start(self, program):
         frame = upload_nibbles(program)
         for nibble in frame[:-1]:
             await self.send(nibble)
             assert int(self.dut.uio_oe.value) == 0
         await self.send(frame[-1])
 
+    async def upload(self, program):
+        await self.start(program)
         for _ in range(4):
             await FallingEdge(self.dut.clk)
             if int(self.dut.uio_oe.value) == 1:
@@ -118,3 +120,39 @@ async def test_loader_bounds_and_reset(dut):
     await host.reset()
     await host.upload([drive(0, 1)])
     assert await host.sample_pin(20) == [0] * 20
+
+
+@cocotb.test()
+async def test_open_drain_response_to_scl_edge(dut):
+    host = LoaderHost(dut)
+    await host.reset()
+    dut.uio_in.value = 0b11  # SCL high and an external pull-up on SDA.
+    await host.start([
+        branch_pin(1, 1, 0),  # Wait until SCL is low, even if it starts high.
+        branch_pin(1, 0, 1),  # Then wait for it to return high.
+        open_drain(1, 4),     # Pull SDA low for four system clocks.
+        open_drain(0, 1),     # Release SDA before halting.
+        HALT,
+    ])
+
+    for _ in range(8):
+        await FallingEdge(dut.clk)
+        assert int(dut.uio_oe.value) == 0
+    dut.uio_in.value = 0b01
+    for _ in range(8):
+        await FallingEdge(dut.clk)
+        assert int(dut.uio_oe.value) == 0
+
+    dut.uio_in.value = 0b11
+    for _ in range(3):
+        await FallingEdge(dut.clk)
+        assert int(dut.uio_oe.value) == 0
+    for _ in range(4):
+        await FallingEdge(dut.clk)
+        assert int(dut.uio_oe.value) == 1
+        assert int(dut.uio_out.value) == 0
+        dut.uio_in.value = 0b10  # With SDA driven low, the pad reads low.
+    for _ in range(4):
+        await FallingEdge(dut.clk)
+        assert int(dut.uio_oe.value) == 0
+        dut.uio_in.value = 0b11  # Once released, the pull-up restores SDA high.

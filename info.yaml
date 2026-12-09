@@ -3,7 +3,7 @@ project:
   title:        "Vicarius"      # Project title
   author:       "Md Abrar Shahriar Kabir"      # Your name
   discord:      "ggly.frvr"      # Your discord username, for communication and automatically assigning you a Tapeout role (optional)
-  description:  "A programmable pin engine with cycle-timed instructions and a UART transmit example."
+  description:  "A programmable pin engine with timed output, pin branches, and UART transmit."
   language:     "Verilog" # other examples include SystemVerilog, Amaranth, VHDL, etc
   clock_hz:     20000000       # Clock frequency in Hz (or 0 if not applicable)
 
@@ -45,8 +45,8 @@ pinout:
   uo[7]: ""
 
   # Bidirectional pins
-  uio[0]: "TX"
-  uio[1]: ""
+  uio[0]: "TX / SDA"
+  uio[1]: "SCL input"
   uio[2]: ""
   uio[3]: ""
   uio[4]: ""

@@ -42,6 +42,7 @@ module tt_um_top_ggly_frvr (
         .write_data(write_data),
         .program_length(program_length),
         .run(run),
+        .pin_in(uio_in[1:0]),
         .tx_out(tx_out),
         .tx_oe(tx_oe)
     );
@@ -50,6 +51,6 @@ module tt_um_top_ggly_frvr (
     assign uio_out = {7'b0, tx_out};
     assign uio_oe  = {7'b0, tx_oe};
 
-    wire _unused = &{1'b0, ena, ui_in[7:5], uio_in};
+    wire _unused = &{1'b0, ena, ui_in[7:5], uio_in[7:2]};
 
 endmodule
