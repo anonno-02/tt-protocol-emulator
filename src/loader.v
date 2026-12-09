@@ -5,9 +5,9 @@ module vicarius_loader (
     input  wire        req,
     output reg         ack,
     output wire        write_en,
-    output reg  [3:0]  write_addr,
+    output reg  [6:0]  write_addr,
     output wire [23:0] write_data,
-    output reg  [4:0]  program_length,
+    output reg  [7:0]  program_length,
     output reg         run
 );
     localparam [2:0] LENGTH_LOW  = 3'd0,
@@ -38,8 +38,8 @@ module vicarius_loader (
             length_low     <= 4'd0;
             nibble_index   <= 3'd0;
             word_shift     <= 20'd0;
-            write_addr     <= 4'd0;
-            program_length <= 5'd0;
+            write_addr     <= 7'd0;
+            program_length <= 8'd0;
         end else begin
             req_meta <= req;
             req_sync <= req_meta;
@@ -53,8 +53,8 @@ module vicarius_loader (
                         state      <= LENGTH_HIGH;
                     end
                     LENGTH_HIGH: begin
-                        if (requested_length >= 8'd1 && requested_length <= 8'd16) begin
-                            program_length <= requested_length[4:0];
+                        if (requested_length >= 8'd1 && requested_length <= 8'd128) begin
+                            program_length <= requested_length;
                             state          <= LOAD_WORDS;
                         end else begin
                             state <= LOCKED;
@@ -63,10 +63,10 @@ module vicarius_loader (
                     LOAD_WORDS: begin
                         if (nibble_index == 3'd5) begin
                             nibble_index <= 3'd0;
-                            if ({1'b0, write_addr} == program_length - 5'd1)
+                            if ({1'b0, write_addr} == program_length - 8'd1)
                                 state <= WAIT_RUN;
                             else
-                                write_addr <= write_addr + 4'd1;
+                                write_addr <= write_addr + 7'd1;
                         end else begin
                             word_shift   <= {data, word_shift[19:4]};
                             nibble_index <= nibble_index + 3'd1;

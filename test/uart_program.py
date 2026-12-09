@@ -19,9 +19,48 @@ def open_drain(pull_low, clocks):
 
 
 def branch_pin(pin, level, target):
-    if pin not in (0, 1) or level not in (0, 1) or not 0 <= target < 16:
-        raise ValueError("BRANCH_PIN requires pin and level 0 or 1 and a target address 0–15")
+    if pin not in (0, 1) or level not in (0, 1) or not 0 <= target < 128:
+        raise ValueError("BRANCH_PIN requires pin and level 0 or 1 and a target address 0–127")
     return 0x300000 | (pin << 17) | (level << 16) | target
+
+
+def wait_edge(pin, level, other_level=None):
+    if pin not in (0, 1) or level not in (0, 1) or other_level not in (None, 0, 1):
+        raise ValueError("WAIT_EDGE requires pin and level 0 or 1")
+    qualifier = 0 if other_level is None else 2 | other_level
+    return 0x400000 | (pin << 17) | (level << 16) | qualifier
+
+
+def shift_in(clock_pin, edge_level, bits=1):
+    if clock_pin not in (0, 1) or edge_level not in (0, 1) or not 1 <= bits <= 8:
+        raise ValueError("SHIFT_IN requires pin and edge level 0 or 1 and a width of 1–8")
+    return 0x500000 | (clock_pin << 17) | (edge_level << 16) | (bits - 1)
+
+
+def branch_byte(mask, value, target):
+    if not 0 <= mask <= 0xFF or not 0 <= value <= 0xFF or value & ~mask or not 0 <= target < 16:
+        raise ValueError("BRANCH_BYTE requires a masked byte value and a target address 0–15")
+    return 0x600000 | (mask << 12) | (value << 4) | target
+
+
+def branch_eq(value, target):
+    if not 0 <= value <= 0xFF or not 0 <= target < 128:
+        raise ValueError("BRANCH_EQ requires a byte and a target address 0–127")
+    if target < 64:
+        return 0x700000 | (value << 6) | target
+    return 0x780000 | (value << 7) | target
+
+
+def load_byte(value):
+    if not 0 <= value <= 0xFF:
+        raise ValueError("LOAD_BYTE requires one byte")
+    return 0x800000 | value
+
+
+def shift_out(edge_level, bits=8):
+    if edge_level not in (0, 1) or not 1 <= bits <= 8:
+        raise ValueError("SHIFT_OUT requires edge level 0 or 1 and a width of 1–8")
+    return 0x920000 | (edge_level << 16) | (bits - 1)
 
 
 def uart_tx(byte):
@@ -33,8 +72,8 @@ def uart_tx(byte):
 
 
 def upload_nibbles(program):
-    if not 1 <= len(program) <= 16:
-        raise ValueError("Program must contain 1–16 words")
+    if not 1 <= len(program) <= 128:
+        raise ValueError("Program must contain 1–128 words")
     nibbles = [len(program) & 0xF, len(program) >> 4]
     for word in program:
         if not 0 <= word <= 0xFFFFFF:

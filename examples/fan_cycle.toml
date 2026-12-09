@@ -1,0 +1,13 @@
+first_reading_delay_ms = 125
+
+[[temperature_steps]]
+at_ms = 0
+celsius = 25
+
+[[temperature_steps]]
+at_ms = 3000
+celsius = 80
+
+[[temperature_steps]]
+at_ms = 6000
+celsius = 25

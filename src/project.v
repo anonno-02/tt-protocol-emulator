@@ -17,8 +17,8 @@ module tt_um_top_ggly_frvr (
 );
 
     wire ack, run, tx_out, tx_oe, write_en;
-    wire [3:0] write_addr;
-    wire [4:0] program_length;
+    wire [6:0] write_addr;
+    wire [7:0] program_length;
     wire [23:0] write_data;
 
     vicarius_loader loader (

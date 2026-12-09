@@ -1,10 +1,14 @@
 # SPDX-FileCopyrightText: © 2024 Tiny Tapeout
 # SPDX-License-Identifier: Apache-2.0
 
+from pathlib import Path
+
 import cocotb
 from cocotb.clock import Clock
 from cocotb.triggers import ClockCycles, FallingEdge
 
+from i2c_program import address_ack, tmp117_id
+from tmp117_program import read_scenario, tmp117_startup
 from uart_program import HALT, branch_pin, drive, open_drain, uart_tx, upload_nibbles
 
 
@@ -97,7 +101,7 @@ async def test_uploaded_uart_bytes(dut):
 @cocotb.test()
 async def test_loader_bounds_and_reset(dut):
     host = LoaderHost(dut)
-    for low, high in ((0, 0), (1, 1)):  # Invalid lengths 0 and 17.
+    for low, high in ((0, 0), (1, 8)):  # Invalid lengths 0 and 129.
         await host.reset()
         for nibble in [low, high, *upload_nibbles([drive(1, 4)])]:
             await host.send(nibble)
@@ -113,9 +117,9 @@ async def test_loader_bounds_and_reset(dut):
     assert int(dut.uio_oe.value) == 0
 
     await host.reset()
-    await host.upload([drive(1, 1)] + [drive(0, 1)] * 14 + [drive(1, 1)])
+    await host.upload([drive(1, 1)] + [drive(0, 1)] * 126 + [drive(1, 1)])
     # The last slot executes, and the instruction pointer cannot wrap to slot zero.
-    assert await host.sample_pin(34) == [1] + [0] * 14 + [1] * 19
+    assert await host.sample_pin(146) == [1] + [0] * 126 + [1] * 19
 
     await host.reset()
     await host.upload([drive(0, 1)])
@@ -156,3 +160,184 @@ async def test_open_drain_response_to_scl_edge(dut):
         await FallingEdge(dut.clk)
         assert int(dut.uio_oe.value) == 0
         dut.uio_in.value = 0b11  # Once released, the pull-up restores SDA high.
+
+
+class I2cController:
+    half_bit = 100  # 5 us at 20 MHz, giving a 100 kHz bus.
+
+    def __init__(self, dut):
+        self.dut = dut
+
+    async def phase(self, scl, controller_low):
+        dut = self.dut
+        samples = []
+        for _ in range(self.half_bit):
+            oe = int(dut.uio_oe.value)
+            assert oe in (0, 1), "The target drove a pin other than SDA"
+            if oe:
+                assert int(dut.uio_out.value) == 0, "The target drove SDA high"
+            sda = int(not (controller_low or oe))
+            dut.uio_in.value = (scl << 1) | sda
+            samples.append((sda, oe))
+            await FallingEdge(dut.clk)
+        return samples
+
+    async def start(self):
+        await self.phase(1, False)
+        await self.phase(1, True)
+
+    async def stop(self):
+        await self.phase(0, True)
+        await self.phase(1, True)
+        assert await self.phase(1, False) == [(1, 0)] * self.half_bit
+
+    async def write_byte(self, byte, ack):
+        for shift in range(7, -1, -1):
+            bit = (byte >> shift) & 1
+            low = await self.phase(0, not bit)
+            assert low[-10:] == [(bit, 0)] * 10
+            assert await self.phase(1, not bit) == [(bit, 0)] * self.half_bit
+
+        expected = (int(not ack), int(ack))
+        low = await self.phase(0, False)
+        assert low[-10:] == [expected] * 10, "SDA missed ninth-clock setup"
+        assert await self.phase(1, False) == [expected] * self.half_bit
+
+    async def read_byte(self, ack):
+        result = 0
+        for _ in range(8):
+            low = await self.phase(0, False)
+            sda, drive = low[-1]
+            assert low[-10:] == [(sda, drive)] * 10
+            assert await self.phase(1, False) == [(sda, drive)] * self.half_bit
+            result = (result << 1) | sda
+        low = await self.phase(0, ack)
+        expected = (int(not ack), 0)
+        assert low[-10:] == [expected] * 10, "Target did not release SDA for controller ACK"
+        assert await self.phase(1, ack) == [expected] * self.half_bit
+        return result
+
+    async def read_register(self, pointer):
+        await self.start()
+        await self.write_byte(0x90, ack=True)
+        await self.write_byte(pointer, ack=True)
+        await self.phase(0, False)
+        await self.start()
+        await self.write_byte(0x91, ack=True)
+        high = await self.read_byte(ack=True)
+        low = await self.read_byte(ack=False)
+        await self.stop()
+        return (high << 8) | low
+
+    async def idle_ms(self, milliseconds):
+        await ClockCycles(self.dut.clk, 20_000 * milliseconds)
+        await FallingEdge(self.dut.clk)
+
+    async def soft_reset(self):
+        config = await self.read_register(0x01)
+        await self.start()
+        await self.write_byte(0x90, ack=True)
+        await self.write_byte(0x01, ack=True)
+        await self.write_byte(config >> 8, ack=True)
+        await self.write_byte((config & 0xFF) | 0x02, ack=True)
+        await self.stop()
+        await self.idle_ms(2)
+
+
+@cocotb.test()
+async def test_i2c_address_ack(dut):
+    host = LoaderHost(dut)
+    bus = I2cController(dut)
+    for configured, sent, read in ((0x48, 0x48, 0), (0x48, 0x48, 1),
+                                   (0x48, 0x49, 0), (0x49, 0x49, 0)):
+        await host.reset()
+        dut.uio_in.value = 0b11
+        await host.start(address_ack(configured))
+        await bus.start()
+        await bus.write_byte((sent << 1) | read, ack=configured == sent)
+        release = await bus.phase(0, False)
+        assert release[8:] == [(1, 0)] * (bus.half_bit - 8)
+        await bus.stop()
+
+
+@cocotb.test()
+async def test_tmp117_device_id(dut):
+    host = LoaderHost(dut)
+    bus = I2cController(dut)
+
+    for pointer in (0x00, 0x0F):
+        await host.reset()
+        dut.uio_in.value = 0b11
+        await host.start(tmp117_id())
+        await bus.start()
+        await bus.write_byte(0x90, ack=True)
+        await bus.write_byte(pointer, ack=pointer == 0x0F)
+        if pointer == 0x0F:
+            await bus.phase(0, False)
+            await bus.start()  # Repeated START without STOP.
+            await bus.write_byte(0x91, ack=True)
+            assert await bus.read_byte(ack=True) == 0x01
+            assert await bus.read_byte(ack=False) == 0x17
+        await bus.stop()
+
+
+@cocotb.test()
+async def test_tmp117_driver_startup(dut):
+    host = LoaderHost(dut)
+    bus = I2cController(dut)
+
+    await host.reset()
+    dut.uio_in.value = 0b11
+    await host.start(tmp117_startup(conversion_ms=8))
+    # The driver's I2C-device probe writes only the address and then stops.
+    await bus.start()
+    await bus.write_byte(0x90, ack=True)
+    await bus.stop()
+    assert await bus.read_register(0x0F) == 0x0117
+
+    await bus.soft_reset()
+    early_config = await bus.read_register(0x01)
+    assert early_config == 0x0220
+    assert await bus.read_register(0x00) == 0x8000
+    for _ in range(12):
+        await bus.idle_ms(1)
+        if (await bus.read_register(0x01)) & 0x2000:
+            break
+    else:
+        raise AssertionError("TMP117 never reported Data_Ready after reset")
+
+    assert await bus.read_register(0x01) == 0x0220  # Ready cleared by the previous read.
+    assert await bus.read_register(0x00) == 0x0C80  # 25 °C.
+
+    await bus.soft_reset()
+    await bus.idle_ms(8)
+    assert await bus.read_register(0x00) == 0x0C80
+    assert await bus.read_register(0x01) == 0x0220  # A temperature read also clears ready.
+
+
+@cocotb.test()
+async def test_tmp117_fan_scenario(dut):
+    host = LoaderHost(dut)
+    bus = I2cController(dut)
+    scenario = Path(__file__).resolve().parents[1] / "examples" / "fan_cycle.toml"
+    _, steps = read_scenario(scenario)
+    accelerated = [(at_ms // 250, celsius) for at_ms, celsius in steps]
+    await host.reset()
+    dut.uio_in.value = 0b11
+    await host.start(tmp117_startup(8, accelerated))
+    await bus.soft_reset()
+    assert await bus.read_register(0x00) == 0x8000
+
+    temperatures, fan_output = [], []
+    for delay in (7, 12, 12):
+        await bus.idle_ms(delay)
+        assert await bus.read_register(0x01) == 0x2220
+        raw = await bus.read_register(0x00)
+        signed = raw if raw < 0x8000 else raw - 0x10000
+        temperature = signed / 128
+        temperatures.append(temperature)
+        fan_output.append(temperature >= 50)
+        assert await bus.read_register(0x01) == 0x0220
+
+    assert temperatures == [25, 80, 25]
+    assert fan_output == [False, True, False]
