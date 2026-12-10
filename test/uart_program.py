@@ -1,40 +1,91 @@
 """Encode Vicarius pin instructions and loader frames."""
 
 import argparse
+import sys
+
+from assembler import Assembler, MAX_PROGRAM_WORDS
 
 HALT = 0
 UART_BIT_CLOCKS = 174
+UART_TX, UART_RX, UART_FRAMING_ERROR = 0, 1, 2
+DATA_BUFFER_BYTES = 32
 
 
-def drive(level, clocks):
+def drive(level, clocks, pin=0):
+    if pin not in range(8):
+        raise ValueError("DRIVE requires pin 0–7")
     if level not in (0, 1) or not 1 <= clocks <= 0xFFFF:
         raise ValueError("DRIVE requires level 0 or 1 and 1–65535 clocks")
-    return 0x100000 | (level << 16) | clocks
+    return 0x100000 | (pin << 17) | (level << 16) | clocks
 
 
-def open_drain(pull_low, clocks):
+def open_drain(pull_low, clocks, pin=0):
+    if pin not in range(8):
+        raise ValueError("OPEN_DRAIN requires pin 0–7")
     if pull_low not in (0, 1) or not 1 <= clocks <= 0xFFFF:
         raise ValueError("OPEN_DRAIN requires pull_low 0 or 1 and 1–65535 clocks")
-    return 0x200000 | (pull_low << 16) | clocks
+    return 0x200000 | (pin << 17) | (pull_low << 16) | clocks
+
+
+def set_pins(mask, *, enables, levels):
+    """Update the direction and level of each selected pin on the same clock."""
+    if not all(0 <= value <= 0xFF for value in (mask, enables, levels)):
+        raise ValueError("SET_PINS requires three 8-bit masks")
+    if enables & ~mask or levels & ~enables:
+        raise ValueError("SET_PINS needs enables inside the mask and levels inside enables")
+
+    word = 0xD80000
+    for pin in range(8):
+        bit = 1 << pin
+        if bit & mask:
+            action = 1  # Release.
+            if bit & enables:
+                action = 2 | int(bool(bit & levels))
+            word |= action << (2 * pin)
+    return word
 
 
 def branch_pin(pin, level, target):
-    if pin not in (0, 1) or level not in (0, 1) or not 0 <= target < 128:
-        raise ValueError("BRANCH_PIN requires pin and level 0 or 1 and a target address 0–127")
+    if pin not in range(8) or level not in (0, 1) or not 0 <= target < 128:
+        raise ValueError("BRANCH_PIN requires pin 0–7, level 0 or 1 and a target address 0–127")
     return 0x300000 | (pin << 17) | (level << 16) | target
 
 
 def wait_edge(pin, level, other_level=None):
-    if pin not in (0, 1) or level not in (0, 1) or other_level not in (None, 0, 1):
-        raise ValueError("WAIT_EDGE requires pin and level 0 or 1")
+    if pin not in range(8) or level not in (0, 1) or other_level not in (None, 0, 1):
+        raise ValueError("WAIT_EDGE requires pin 0–7 and level 0 or 1")
+    if other_level is not None and pin not in (0, 1):
+        raise ValueError("A qualified WAIT_EDGE requires pin 0 or 1")
     qualifier = 0 if other_level is None else 2 | other_level
     return 0x400000 | (pin << 17) | (level << 16) | qualifier
 
 
-def shift_in(clock_pin, edge_level, bits=1):
-    if clock_pin not in (0, 1) or edge_level not in (0, 1) or not 1 <= bits <= 8:
-        raise ValueError("SHIFT_IN requires pin and edge level 0 or 1 and a width of 1–8")
-    return 0x500000 | (clock_pin << 17) | (edge_level << 16) | (bits - 1)
+def _shift_instruction(opcode, clock_pin, edge_level, bits, data_pin, lsb_first):
+    if clock_pin not in range(8) or edge_level not in (0, 1) or not 1 <= bits <= 8:
+        raise ValueError("Shift requires clock pin 0–7, edge level 0 or 1 and a width of 1–8")
+    if not isinstance(lsb_first, bool):
+        raise ValueError("lsb_first must be True or False")
+    if data_pin is None and clock_pin in (0, 1):
+        data_pin = 1 - clock_pin
+    if data_pin not in range(8) or data_pin == clock_pin:
+        raise ValueError("Shift requires a data pin 0–7 distinct from the clock pin")
+
+    word = opcode | (clock_pin << 17) | (edge_level << 16) | (bits - 1)
+    legacy_pins = data_pin == 1 - clock_pin and (opcode == 0x500000 or clock_pin == 1)
+    if legacy_pins and not lsb_first:
+        return word
+    return word | 0x4000 | (int(lsb_first) << 13) | (data_pin << 10)
+
+
+def shift_in(clock_pin, edge_level, bits=1, *, data_pin=None, lsb_first=False):
+    """Sample the data pin on each selected clock edge."""
+    return _shift_instruction(0x500000, clock_pin, edge_level, bits, data_pin, lsb_first)
+
+
+def sample_in(pin):
+    if pin not in range(8):
+        raise ValueError("SAMPLE_IN requires input pin 0–7")
+    return 0x508000 | (pin << 17)
 
 
 def branch_byte(mask, value, target):
@@ -51,16 +102,57 @@ def branch_eq(value, target):
     return 0x780000 | (value << 7) | target
 
 
+def branch_bit(bit, level, target):
+    if bit not in range(8) or level not in (0, 1) or not 0 <= target < MAX_PROGRAM_WORDS:
+        raise ValueError("BRANCH_BIT requires bit 0–7, level 0 or 1 and a target address 0–127")
+    return 0xE00000 | (bit << 8) | (level << 7) | target
+
+
+def wait_clocks(clocks):
+    if not isinstance(clocks, int) or not 1 <= clocks <= 0xFFFF:
+        raise ValueError("WAIT_CLOCKS requires 1–65535 clocks")
+    return 0xB10000 | clocks
+
+
 def load_byte(value):
     if not 0 <= value <= 0xFF:
         raise ValueError("LOAD_BYTE requires one byte")
     return 0x800000 | value
 
 
-def shift_out(edge_level, bits=8):
-    if edge_level not in (0, 1) or not 1 <= bits <= 8:
-        raise ValueError("SHIFT_OUT requires edge level 0 or 1 and a width of 1–8")
-    return 0x920000 | (edge_level << 16) | (bits - 1)
+def data_seek(address):
+    if not isinstance(address, int) or not 0 <= address < DATA_BUFFER_BYTES:
+        raise ValueError("DATA_SEEK requires a buffer address 0–31")
+    return 0x8C0000 | address
+
+
+def data_read():
+    return 0x8D0000
+
+
+def data_write():
+    return 0x8D0001
+
+
+def branch_data_end(target):
+    if not isinstance(target, int) or not 0 <= target < 128:
+        raise ValueError("BRANCH_DATA_END requires a target address 0–127")
+    return 0x8E0000 | target
+
+
+def jump(target):
+    if not isinstance(target, int) or not 0 <= target < MAX_PROGRAM_WORDS:
+        raise ValueError("JUMP requires a target address 0–127")
+    return 0xA00000 | target
+
+
+def call(target):
+    return 0x080000 | jump(target)
+
+
+def shift_out(edge_level, bits=8, *, clock_pin=1, data_pin=None, lsb_first=False):
+    """Drive zero or release the data pin on each selected clock edge."""
+    return _shift_instruction(0x900000, clock_pin, edge_level, bits, data_pin, lsb_first)
 
 
 def uart_tx(byte):
@@ -68,26 +160,86 @@ def uart_tx(byte):
         raise ValueError("UART transmit requires one byte")
     data_bits = [(byte >> bit) & 1 for bit in range(8)]
     levels = [1, 0, *data_bits, 1]  # Idle, start, eight data bits, stop.
-    return [drive(level, UART_BIT_CLOCKS) for level in levels] + [HALT]
+    program = Assembler(pins={"TX": UART_TX})
+    tx = program.pin("TX")
+    program.emit(*(drive(level, UART_BIT_CLOCKS, pin=tx) for level in levels), HALT)
+    return program.assemble()
 
 
-def upload_nibbles(program):
-    if not 1 <= len(program) <= 128:
-        raise ValueError("Program must contain 1–128 words")
+def uart_echo():
+    """Receive 115200 baud 8N1 and echo each accepted byte."""
+    program = Assembler(pins={"TX": UART_TX, "RX": UART_RX, "FRAMING_ERROR": UART_FRAMING_ERROR})
+    tx, rx, error = program.pin("TX"), program.pin("RX"), program.pin("FRAMING_ERROR")
+    bit_clocks = UART_BIT_CLOCKS
+    half_bit = bit_clocks // 2
+    program.emit(drive(1, 1, tx), drive(0, 1, error))
+
+    program.label("wait_idle")
+    program.target(branch_pin, "wait_idle", rx, 0)
+    program.emit(wait_edge(rx, 0), wait_clocks(half_bit))
+    program.target(branch_pin, "wait_idle", rx, 1)  # Reject a short start pulse.
+
+    program.emit(wait_clocks(bit_clocks - 1))
+    for _ in range(8):
+        program.emit(sample_in(rx), wait_clocks(bit_clocks - 1))
+    program.target(branch_pin, "framing_error", rx, 0)
+    program.emit(drive(0, 1, error), wait_clocks(half_bit), drive(0, bit_clocks - 1, tx))
+
+    # SAMPLE_IN shifts left. Bit 7 now contains the first (least significant) wire bit.
+    for bit in range(7, -1, -1):
+        program.label(f"tx_bit_{bit}")
+        program.target(branch_bit, f"tx_high_{bit}", bit, 1)
+        program.emit(drive(0, bit_clocks - 2, tx))
+        program.target(jump, f"tx_bit_{bit - 1}" if bit else "stop")
+        program.label(f"tx_high_{bit}")
+        program.emit(drive(1, bit_clocks - 1, tx))
+
+    program.label("stop")
+    program.emit(wait_clocks(1), drive(1, bit_clocks, tx))
+    program.target(jump, "wait_idle")
+
+    program.label("framing_error")
+    program.emit(drive(1, 1, error))
+    program.target(jump, "wait_idle")
+    return program.assemble()
+
+
+def upload_nibbles(program, *, data=()):
+    if not 1 <= len(program) <= MAX_PROGRAM_WORDS:
+        raise ValueError(f"Program uses {len(program)} instruction slots (requires 1–{MAX_PROGRAM_WORDS})")
+    data = tuple(data)
+    if len(data) > DATA_BUFFER_BYTES or any(
+        not isinstance(byte, int) or not 0 <= byte <= 0xFF for byte in data
+    ):
+        raise ValueError("Data must contain up to 32 byte values")
     nibbles = [len(program) & 0xF, len(program) >> 4]
     for word in program:
         if not 0 <= word <= 0xFFFFFF:
             raise ValueError("Instructions must fit in 24 bits")
         nibbles.extend((word >> shift) & 0xF for shift in range(0, 24, 4))
+    if data:
+        nibbles.extend((0xB, len(data) & 0xF, len(data) >> 4))
+        for byte in data:
+            nibbles.extend((byte & 0xF, byte >> 4))
     return nibbles + [0xA]
 
 
+def print_upload(program, *, data=()):
+    """Write a loader frame on stdout and its instruction usage on stderr."""
+    frame = upload_nibbles(program, data=data)
+    used = len(program)
+    free = MAX_PROGRAM_WORDS - used
+    print(f"Instructions: {used}/{MAX_PROGRAM_WORDS} slots used ({free} free)", file=sys.stderr)
+    print(" ".join(f"{nibble:X}" for nibble in frame))
+
+
 if __name__ == "__main__":
-    parser = argparse.ArgumentParser(description="Print the upload nibbles for one UART byte.")
-    parser.add_argument("byte", type=lambda value: int(value, 0), help="Byte, for example 0x55")
+    parser = argparse.ArgumentParser(description="Print a UART transmit or receive-and-echo frame.")
+    mode = parser.add_mutually_exclusive_group(required=True)
+    mode.add_argument("byte", nargs="?", type=lambda value: int(value, 0), help="Byte, for example 0x55")
+    mode.add_argument("--echo", action="store_true", help="Receive and echo bytes at 115200 baud, 8N1")
     args = parser.parse_args()
     try:
-        nibbles = upload_nibbles(uart_tx(args.byte))
+        print_upload(uart_echo() if args.echo else uart_tx(args.byte))
     except ValueError as error:
         parser.error(str(error))
-    print(" ".join(f"{nibble:X}" for nibble in nibbles))

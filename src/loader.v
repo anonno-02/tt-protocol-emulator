@@ -7,6 +7,9 @@ module vicarius_loader (
     output wire        write_en,
     output reg  [6:0]  write_addr,
     output wire [23:0] write_data,
+    output wire        preload_en,
+    output reg  [4:0]  preload_addr,
+    output wire [7:0]  preload_data,
     output reg  [7:0]  program_length,
     output reg         run
 );
@@ -14,19 +17,25 @@ module vicarius_loader (
                      LENGTH_HIGH = 3'd1,
                      LOAD_WORDS  = 3'd2,
                      WAIT_RUN    = 3'd3,
-                     LOCKED      = 3'd4;
+                     LOCKED      = 3'd4,
+                     DATA_LENGTH_LOW  = 3'd5,
+                     DATA_LENGTH_HIGH = 3'd6,
+                     LOAD_DATA        = 3'd7;
 
     reg [2:0] state;
     reg req_meta, req_sync;
     reg [3:0] length_low;
     reg [2:0] nibble_index;
     reg [19:0] word_shift;
+    reg [5:0] data_length;
 
     // The host holds data stable until acknowledgment. Only req is synchronized.
     wire received = req_sync != ack;
     wire [7:0] requested_length = {data, length_low};
     assign write_data = {data, word_shift};
     assign write_en = rst_n && received && state == LOAD_WORDS && nibble_index == 3'd5;
+    assign preload_data = requested_length;
+    assign preload_en = rst_n && received && state == LOAD_DATA && nibble_index[0];
 
     always @(posedge clk) begin
         if (!rst_n) begin
@@ -39,6 +48,8 @@ module vicarius_loader (
             nibble_index   <= 3'd0;
             word_shift     <= 20'd0;
             write_addr     <= 7'd0;
+            preload_addr   <= 5'd0;
+            data_length    <= 6'd0;
             program_length <= 8'd0;
         end else begin
             req_meta <= req;
@@ -76,6 +87,32 @@ module vicarius_loader (
                         if (data == 4'hA) begin
                             run   <= 1'b1;
                             state <= LOCKED;
+                        end else if (data == 4'hB && data_length == 6'd0) begin
+                            state <= DATA_LENGTH_LOW;
+                        end
+                    end
+                    DATA_LENGTH_LOW: begin
+                        length_low <= data;
+                        state      <= DATA_LENGTH_HIGH;
+                    end
+                    DATA_LENGTH_HIGH: begin
+                        if (requested_length >= 8'd1 && requested_length <= 8'd32) begin
+                            data_length <= requested_length[5:0];
+                            state       <= LOAD_DATA;
+                        end else begin
+                            state <= LOCKED;
+                        end
+                    end
+                    LOAD_DATA: begin
+                        if (nibble_index[0]) begin
+                            nibble_index <= 3'd0;
+                            if ({1'b0, preload_addr} == data_length - 6'd1)
+                                state <= WAIT_RUN;
+                            else
+                                preload_addr <= preload_addr + 5'd1;
+                        end else begin
+                            length_low   <= data;
+                            nibble_index <= 3'd1;
                         end
                     end
                     default: state <= LOCKED;

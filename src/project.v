@@ -16,8 +16,10 @@ module tt_um_top_ggly_frvr (
     input  wire       rst_n     // reset_n - low to reset
 );
 
-    wire ack, run, tx_out, tx_oe, write_en;
+    wire ack, run, write_en, preload_en;
     wire [6:0] write_addr;
+    wire [4:0] preload_addr;
+    wire [7:0] preload_data;
     wire [7:0] program_length;
     wire [23:0] write_data;
 
@@ -30,6 +32,9 @@ module tt_um_top_ggly_frvr (
         .write_en(write_en),
         .write_addr(write_addr),
         .write_data(write_data),
+        .preload_en(preload_en),
+        .preload_addr(preload_addr),
+        .preload_data(preload_data),
         .program_length(program_length),
         .run(run)
     );
@@ -40,17 +45,17 @@ module tt_um_top_ggly_frvr (
         .write_en(write_en),
         .write_addr(write_addr),
         .write_data(write_data),
+        .preload_en(preload_en),
+        .preload_addr(preload_addr),
+        .preload_data(preload_data),
         .program_length(program_length),
         .run(run),
-        .pin_in(uio_in[1:0]),
-        .tx_out(tx_out),
-        .tx_oe(tx_oe)
+        .pin_in(uio_in),
+        .pin_out(uio_out),
+        .pin_oe(uio_oe)
     );
 
     assign uo_out  = {7'b0, ack};
-    assign uio_out = {7'b0, tx_out};
-    assign uio_oe  = {7'b0, tx_oe};
-
-    wire _unused = &{1'b0, ena, ui_in[7:5], uio_in[7:2]};
+    wire _unused = &{1'b0, ena, ui_in[7:5]};
 
 endmodule

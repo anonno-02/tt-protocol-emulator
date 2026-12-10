@@ -1,13 +1,45 @@
+# Local editor, assistant, and operating system files
 .DS_Store
-.idea
+Desktop.ini
+Thumbs.db
+.idea/
+/.agents/
+/.codex/
+/.aws/
+
+# Local credentials and configuration
+.env
+.env.*
+!.env.example
+*.key
+*.pem
+*.p12
+*.pfx
+
+# Python environments and caches
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+
+# Generated program images, simulation outputs, and waveforms
+*.nibbles
+*.vvp
 *.vcd
 *.fst
 *.fst.hier
-runs
-tt_submission
-src/user_config.json
-src/config_merged.json
-test/sim_build
-test/__pycache__/
-test/results.xml
-test/gate_level_netlist.v
+*.gtkw.bak
+/test/sim_build/
+/test/output/
+/test/results.xml
+/test/gate_level_netlist.v
+
+# Tiny Tapeout support checkout and generated layout outputs
+/tt/
+/runs/
+/tt_submission/
+/src/user_config.json
+/src/config_merged.json
+*.gds
+*.oas
