@@ -16,11 +16,11 @@ module tt_um_top_ggly_frvr (
     input  wire       rst_n     // reset_n - low to reset
 );
 
-    wire ack, run, write_en, preload_en;
-    wire [6:0] write_addr;
-    wire [4:0] preload_addr;
+    wire ack, run, write_en, preload_en, extended;
+    wire [7:0] write_addr;
+    wire [5:0] preload_addr;
     wire [7:0] preload_data;
-    wire [7:0] program_length;
+    wire [8:0] program_length;
     wire [23:0] write_data;
 
     vicarius_loader loader (
@@ -36,6 +36,7 @@ module tt_um_top_ggly_frvr (
         .preload_addr(preload_addr),
         .preload_data(preload_data),
         .program_length(program_length),
+        .extended(extended),
         .run(run)
     );
 
@@ -49,6 +50,7 @@ module tt_um_top_ggly_frvr (
         .preload_addr(preload_addr),
         .preload_data(preload_data),
         .program_length(program_length),
+        .extended(extended),
         .run(run),
         .pin_in(uio_in),
         .pin_out(uio_out),

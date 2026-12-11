@@ -2,24 +2,25 @@ module vicarius_engine (
     input  wire        clk,
     input  wire        rst_n,
     input  wire        write_en,
-    input  wire [6:0]  write_addr,
+    input  wire [7:0]  write_addr,
     input  wire [23:0] write_data,
     input  wire        preload_en,
-    input  wire [4:0]  preload_addr,
+    input  wire [5:0]  preload_addr,
     input  wire [7:0]  preload_data,
-    input  wire [7:0]  program_length,
+    input  wire [8:0]  program_length,
+    input  wire        extended,
     input  wire        run,
     input  wire [7:0]  pin_in,
     output reg  [7:0]  pin_out,
     output reg  [7:0]  pin_oe
 );
-    reg [23:0] program_memory [0:127];
-    reg [7:0] data_memory [0:31];
-    reg [31:0] data_valid;
-    reg [5:0] data_length;
-    reg [5:0] data_ptr;
+    reg [23:0] program_memory [0:255];
+    reg [7:0] data_memory [0:63];
+    reg [63:0] data_valid;
+    reg [6:0] data_length;
+    reg [6:0] data_ptr;
     reg        running;
-    reg [7:0]  pc;
+    reg [8:0]  pc;
     reg [15:0] clocks_left;
     (* async_reg = "true" *) reg [7:0] pin_meta, pin_sync;
     reg [7:0] pin_previous;
@@ -28,13 +29,13 @@ module vicarius_engine (
     reg [7:0] scratch [0:7];
     integer scratch_index;
     integer pin_index;
-    reg [7:0] return_pc;
+    reg [8:0] return_pc;
     reg       return_valid;
     reg [27:0] elapsed_clocks;
     reg [15:0] timer_deadline;
     reg        elapsed_match;
 
-    wire [23:0] instruction = program_memory[pc[6:0]];
+    wire [23:0] instruction = program_memory[pc[7:0]];
     wire [15:0] duration = instruction[15:0];
     wire [3:0] opcode = instruction[23:20];
     wire [2:0] pin = instruction[19:17];
@@ -42,11 +43,21 @@ module vicarius_engine (
     wire drive = opcode == 4'h1;
     wire open_drain = opcode == 4'h2;
     wire short_eq = opcode == 4'h7 && !instruction[19];
-    wire [7:0] branch_target = opcode == 4'h6 ? {4'b0, instruction[3:0]} :
-                               short_eq ? {2'b0, instruction[5:0]} :
-                               {1'b0, instruction[6:0]};
+    reg target_high;
+    always @* begin
+        case (opcode)
+            4'h7: target_high = instruction[15];
+            4'hC: target_high = instruction[10];
+            4'hD: target_high = instruction[9];
+            4'hE: target_high = instruction[11];
+            default: target_high = instruction[7];
+        endcase
+    end
+    wire [8:0] branch_target = opcode == 4'h6 ? {5'b0, instruction[3:0]} :
+                               short_eq ? {3'b0, instruction[5:0]} :
+                               {1'b0, extended && target_high, instruction[6:0]};
     wire target_valid = branch_target < program_length;
-    wire branch_pin = opcode == 4'h3 && instruction[15:7] == 9'd0 && target_valid;
+    wire branch_pin = opcode == 4'h3 && instruction[15:8] == 8'd0 && (extended || !instruction[7]) && target_valid;
     wire selected_input = pin_sync[pin];
     wire pin_edge = selected_input == level && pin_previous[pin] != level;
     wire other_pin = pin_sync[!pin[0]];
@@ -65,32 +76,33 @@ module vicarius_engine (
     wire branch_byte = opcode == 4'h6 && target_valid;
     wire byte_match = (shift_byte & instruction[19:12]) == instruction[11:4];
     wire branch_eq = opcode == 4'h7 && target_valid &&
-                     (short_eq ? instruction[18:14] == 5'd0 : instruction[18:15] == 4'd0);
+                     (short_eq ? instruction[18:14] == 5'd0 : (instruction[18:16] == 3'd0 && (extended || !instruction[15])));
     wire [7:0] eq_byte = short_eq ? instruction[13:6] : instruction[14:7];
     wire load_byte = opcode == 4'h8 && instruction[19:8] == 12'd0;
     wire load_pair = opcode == 4'h8 && instruction[19:18] == 2'b10;
     wire [2:0] pair_base = {instruction[17:16], 1'b0};
-    wire data_seek = instruction[23:16] == 8'h8C && instruction[15:5] == 11'd0;
+    wire data_seek = instruction[23:16] == 8'h8C && instruction[15:6] == 10'd0 && (extended || !instruction[5]);
     wire data_transfer = instruction[23:16] == 8'h8D && instruction[15:1] == 15'd0;
-    wire branch_data_end = instruction[23:16] == 8'h8E && instruction[15:7] == 9'd0 &&
+    wire branch_data_end = instruction[23:16] == 8'h8E && instruction[15:8] == 8'd0 && (extended || !instruction[7]) &&
                            target_valid;
+    wire data_in_bounds = !data_ptr[6] && (extended || !data_ptr[5]);
     wire data_write = running && clocks_left == 16'd0 && pc < program_length &&
-                      data_transfer && instruction[0] && !data_ptr[5];
+                      data_transfer && instruction[0] && data_in_bounds;
     wire buffer_write_en = rst_n && (preload_en || data_write);
-    wire [4:0] buffer_write_addr = preload_en ? preload_addr : data_ptr[4:0];
+    wire [5:0] buffer_write_addr = preload_en ? preload_addr : data_ptr[5:0];
     wire [7:0] buffer_write_byte = preload_en ? preload_data : shift_byte;
-    wire jump = opcode == 4'hA && instruction[19:7] == 13'd0 && target_valid;
-    wire call = opcode == 4'hA && instruction[19:7] == 13'h1000 && target_valid && !return_valid;
+    wire jump = opcode == 4'hA && instruction[19:8] == 12'd0 && (extended || !instruction[7]) && target_valid;
+    wire call = opcode == 4'hA && instruction[19:8] == 12'h800 && (extended || !instruction[7]) && target_valid && !return_valid;
     wire ret = instruction == 24'hA40000 && return_valid && return_pc < program_length;
     wire start_timer = opcode == 4'hB && instruction[19:16] == 4'd0;
     wire wait_clocks = opcode == 4'hB && instruction[19:16] == 4'd1;
-    wire branch_timer = opcode == 4'hB && instruction[19:7] == 13'h1000 && target_valid;
-    wire branch_elapsed = opcode == 4'hB && instruction[19:7] == 13'h0800 && target_valid;
+    wire branch_timer = opcode == 4'hB && instruction[19:8] == 12'h800 && (extended || !instruction[7]) && target_valid;
+    wire branch_elapsed = opcode == 4'hB && instruction[19:8] == 12'h400 && (extended || !instruction[7]) && target_valid;
     wire scratch_access = opcode == 4'hC && instruction[19:4] == 16'd0;
-    wire branch_scratch = opcode == 4'hC && instruction[19:10] == 10'h200 && target_valid;
-    wire branch_pins = opcode == 4'hD && instruction[19:9] == 11'd0 && target_valid;
+    wire branch_scratch = opcode == 4'hC && instruction[19:11] == 9'h100 && (extended || !instruction[10]) && target_valid;
+    wire branch_pins = opcode == 4'hD && instruction[19:10] == 10'd0 && (extended || !instruction[9]) && target_valid;
     wire set_pins = opcode == 4'hD && instruction[19:16] == 4'h8;
-    wire branch_bit = opcode == 4'hE && instruction[19:11] == 9'd0 && target_valid;
+    wire branch_bit = opcode == 4'hE && instruction[19:12] == 8'd0 && (extended || !instruction[11]) && target_valid;
     wire compare_elapsed = opcode == 4'hF;
     wire [19:0] elapsed_ticks = elapsed_clocks[27:8];
     wire branch_taken = (branch_pin && selected_input == level) ||
@@ -141,12 +153,12 @@ module vicarius_engine (
 
     always @(posedge clk) begin
         if (!rst_n) begin
-            data_valid  <= 32'd0;
-            data_length <= 6'd0;
+            data_valid  <= 64'd0;
+            data_length <= 7'd0;
         end else if (buffer_write_en) begin
             data_valid[buffer_write_addr] <= 1'b1;
             if ({1'b0, buffer_write_addr} >= data_length)
-                data_length <= {1'b0, buffer_write_addr} + 6'd1;
+                data_length <= {1'b0, buffer_write_addr} + 7'd1;
         end
     end
 
@@ -155,22 +167,22 @@ module vicarius_engine (
             pin_out     <= 8'd0;
             pin_oe      <= 8'd0;
             running     <= 1'b0;
-            pc          <= 8'd0;
+            pc          <= 9'd0;
             clocks_left <= 16'd0;
             shift_byte  <= 8'd0;
-            data_ptr    <= 6'd0;
+            data_ptr    <= 7'd0;
             bit_index   <= 3'd0;
-            return_pc   <= 8'd0;
+            return_pc   <= 9'd0;
             return_valid <= 1'b0;
             elapsed_match <= 1'b0;
             for (scratch_index = 0; scratch_index < 8; scratch_index = scratch_index + 1)
                 scratch[scratch_index] <= 8'd0;
         end else if (run) begin
             running     <= 1'b1;
-            pc          <= 8'd0;
+            pc          <= 9'd0;
             clocks_left <= 16'd0;
             shift_byte  <= 8'd0;
-            data_ptr    <= 6'd0;
+            data_ptr    <= 7'd0;
             bit_index   <= 3'd0;
             return_valid <= 1'b0;
             elapsed_match <= 1'b0;
@@ -182,10 +194,10 @@ module vicarius_engine (
             end else if (branch_pin || branch_byte || branch_eq || branch_timer ||
                          branch_pins || branch_bit || branch_elapsed || branch_scratch ||
                          branch_data_end) begin
-                pc <= branch_taken ? branch_target : pc + 8'd1;
+                pc <= branch_taken ? branch_target : pc + 9'd1;
             end else if (jump || call) begin
                 if (call) begin
-                    return_pc <= pc + 8'd1;
+                    return_pc <= pc + 9'd1;
                     return_valid <= 1'b1;
                 end
                 pc <= branch_target;
@@ -197,36 +209,36 @@ module vicarius_engine (
                     scratch[instruction[2:0]] <= shift_byte;
                 else
                     shift_byte <= scratch[instruction[2:0]];
-                pc <= pc + 8'd1;
+                pc <= pc + 9'd1;
             end else if (start_timer) begin
                 elapsed_match <= 1'b0;
-                pc <= pc + 8'd1;
+                pc <= pc + 9'd1;
             end else if (compare_elapsed) begin
                 elapsed_match <= elapsed_ticks >= instruction[19:0];
-                pc <= pc + 8'd1;
+                pc <= pc + 9'd1;
             end else if (wait_edge) begin
                 if (pin_edge && (!instruction[1] || other_pin == instruction[0]))
-                    pc <= pc + 8'd1;
+                    pc <= pc + 9'd1;
             end else if (load_byte) begin
                 shift_byte <= instruction[7:0];
-                pc         <= pc + 8'd1;
+                pc         <= pc + 9'd1;
             end else if (load_pair) begin
                 scratch[pair_base]        <= instruction[15:8];
                 scratch[pair_base + 3'd1] <= instruction[7:0];
-                pc                       <= pc + 8'd1;
+                pc                       <= pc + 9'd1;
             end else if (data_seek) begin
-                data_ptr <= {1'b0, instruction[4:0]};
-                pc       <= pc + 8'd1;
+                data_ptr <= {1'b0, instruction[5:0]};
+                pc       <= pc + 9'd1;
             end else if (data_transfer) begin
                 if (!instruction[0])
-                    shift_byte <= !data_ptr[5] && data_valid[data_ptr[4:0]] ?
-                                  data_memory[data_ptr[4:0]] : 8'd0;
-                if (!data_ptr[5])
-                    data_ptr <= data_ptr + 6'd1;
-                pc <= pc + 8'd1;
+                    shift_byte <= data_in_bounds && data_valid[data_ptr[5:0]] ?
+                                  data_memory[data_ptr[5:0]] : 8'd0;
+                if (data_in_bounds)
+                    data_ptr <= data_ptr + 7'd1;
+                pc <= pc + 9'd1;
             end else if (sample_in) begin
                 shift_byte <= {shift_byte[6:0], selected_input};
-                pc         <= pc + 8'd1;
+                pc         <= pc + 9'd1;
             end else if (shift_in || shift_out) begin
                 if (pin_edge) begin
                     shift_byte <= shift_lsb_first ? {shift_input_bit, shift_byte[7:1]} :
@@ -237,7 +249,7 @@ module vicarius_engine (
                     end
                     if (bit_index == instruction[2:0]) begin
                         bit_index <= 3'd0;
-                        pc        <= pc + 8'd1;
+                        pc        <= pc + 9'd1;
                     end else begin
                         bit_index <= bit_index + 3'd1;
                     end
@@ -250,7 +262,7 @@ module vicarius_engine (
                         pin_out[pin_index] <= &instruction[2 * pin_index +: 2];
                     end
                 end
-                pc <= pc + 8'd1;
+                pc <= pc + 9'd1;
             end else if ((drive || open_drain || wait_clocks) && duration != 16'd0) begin
                 if (!wait_clocks) begin
                     pin_out[pin] <= drive && level;
@@ -258,7 +270,7 @@ module vicarius_engine (
                 end
                 // The execution edge starts the first clock of the hold.
                 clocks_left <= duration - 16'd1;
-                pc          <= pc + 8'd1;
+                pc          <= pc + 9'd1;
             end else begin
                 // HALT (word zero) and invalid instructions stop execution.
                 running <= 1'b0;

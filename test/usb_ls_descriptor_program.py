@@ -1,4 +1,4 @@
-"""Build fixed low-speed GET_DESCRIPTOR control reads."""
+"""Build low-speed endpoint-zero control-transfer demos."""
 
 from assembler import Assembler
 from uart_program import (
@@ -6,7 +6,7 @@ from uart_program import (
     jump, load_byte, print_upload, sample_in, set_pins, wait_clocks, wait_edge,
 )
 from usb_ls_program import _crc16
-from usb_ls_setup_program import _line_symbols
+from usb_ls_setup_program import _line_symbols, endpoint_zero_token
 
 REQUEST = bytes.fromhex("8006000300000400")
 LANGUAGE_DESCRIPTOR = bytes.fromhex("04030904")
@@ -21,22 +21,29 @@ END = 0xFF  # Eight consecutive J states cannot occur in stuffed USB data.
 def _wire_bytes(packet):
     levels = _line_symbols(packet)
     if len(levels) % 8:
-        raise ValueError("The descriptor profile needs byte-aligned wire symbols")
+        raise ValueError("The control-transfer profile needs byte-aligned wire symbols")
     return bytes(sum((level == 1) << (7 - index) for index, level in enumerate(levels[i:i + 8]))
                  for i in range(0, len(levels), 8))
 
 
 def usb_ls_get_descriptor():
     """Return the program and templates for the complete four-byte language descriptor."""
-    return _get_descriptor_transfer(REQUEST, LANGUAGE_DESCRIPTOR)
+    return _control_transfer(REQUEST, LANGUAGE_DESCRIPTOR)
 
 
 def usb_ls_get_device_descriptor():
     """Return the program and templates for all 18 device descriptor bytes."""
-    return _get_descriptor_transfer(DEVICE_REQUEST, DEVICE_DESCRIPTOR)
+    return _control_transfer(DEVICE_REQUEST, DEVICE_DESCRIPTOR)
 
 
-def _get_descriptor_transfer(request, descriptor):
+def usb_ls_set_address(address):
+    """Build a SET_ADDRESS transfer from zero to a preconfigured address."""
+    if type(address) is not int or not 1 <= address <= 127:
+        raise ValueError("The configured USB address must be 1–127")
+    return _control_transfer(bytes((0, 5, address, 0, 0, 0, 0, 0)), new_address=address)
+
+
+def _control_transfer(request, descriptor=b"", *, new_address=None):
     program = Assembler()
     emit, label, target = program.emit, program.label, program.target
     references = bytearray()
@@ -48,7 +55,7 @@ def _get_descriptor_transfer(request, descriptor):
 
     def store(data):
         if sync in data or END in data:
-            raise ValueError("Descriptor profile collides with a reserved wire byte")
+            raise ValueError("Control-transfer profile collides with a reserved wire byte")
         address = len(references)
         references.extend(data + bytes((END,)))
         return address
@@ -59,16 +66,21 @@ def _get_descriptor_transfer(request, descriptor):
     def data_packet(pid, payload):
         return bytes((0x80, pid)) + payload + _crc16(payload)
 
-    token_tail = store(_wire_bytes(bytes.fromhex("802d0010"))[2:])
+    token_tail = store(_wire_bytes(endpoint_zero_token(0x2D, 0))[2:])
     setup_tail = store(_wire_bytes(data_packet(0xC3, request))[2:])
-    status_tail = store(_wire_bytes(data_packet(0x4B, b""))[2:])
+    status_wire = _wire_bytes(data_packet(0x4B, b""))
+    status_tail = store(status_wire[2:]) if new_address is None else store(status_wire[1:])
     ack_address = store(_wire_bytes(b"\x80\xD2")[1:])
     chunks = [descriptor[start:start + 8] for start in range(0, len(descriptor), 8)]
     wire_chunks = [
         _wire_bytes(data_packet(0xC3 if index % 2 else 0x4B, chunk))[1:]
         for index, chunk in enumerate(chunks)
     ]
-    descriptor_address = store(wire_chunks[0])
+    if new_address is None:
+        descriptor_address = store(wire_chunks[0])
+    else:
+        new_token_tail = store(_wire_bytes(endpoint_zero_token(0x69, new_address))[2:])
+        nak_address = store(_wire_bytes(b"\x80\x5a")[1:])
     empty_tail = ack_address + 1
 
     def receive_args(pid, address):
@@ -130,25 +142,47 @@ def _get_descriptor_transfer(request, descriptor):
 
     label("main")
     emit(set_pins(outputs, enables=outputs, levels=0))
-    receive(0x2D, token_tail)  # SETUP to address zero, endpoint zero.
-    receive(0xC3, setup_tail)
-    transmit(ack_address)
-    for index, wire in enumerate(wire_chunks):
-        if index:
-            patch_packet(wire_chunks[index - 1] + bytes((END,)), wire)
-        if len(chunks) == 1:
-            receive(0x69, token_tail)
-        else:
-            target(call, "receive_in")
-        transmit(descriptor_address)
-        if len(chunks) == 1:
-            receive(0xD2, empty_tail)
-        else:
-            target(call, "receive_ack")
-    receive(0xE1, token_tail)  # OUT.
-    receive(0x4B, status_tail)  # DATA1 with zero payload bytes.
-    transmit(ack_address)
-    emit(set_pins(complete, enables=complete, levels=complete), HALT)
+    if new_address is None:
+        receive(0x2D, token_tail)  # SETUP to address zero, endpoint zero.
+        receive(0xC3, setup_tail)
+        transmit(ack_address)
+        for index, wire in enumerate(wire_chunks):
+            if index:
+                patch_packet(wire_chunks[index - 1] + bytes((END,)), wire)
+            if len(chunks) == 1:
+                receive(0x69, token_tail)
+            else:
+                target(call, "receive_in")
+            transmit(descriptor_address)
+            if len(chunks) == 1:
+                receive(0xD2, empty_tail)
+            else:
+                target(call, "receive_ack")
+        receive(0xE1, token_tail)  # OUT.
+        receive(0x4B, status_tail)  # DATA1 with zero payload bytes.
+        transmit(ack_address)
+        emit(set_pins(complete, enables=complete, levels=complete), HALT)
+    else:
+        label("listen_setup")
+        receive(0x2D, token_tail)
+        target(branch_eq, "listen_setup", 0)
+        receive(0xC3, setup_tail)
+        target(branch_eq, "listen_setup", 0)
+        transmit(ack_address)
+        label("status_at_zero")
+        receive(0x69, token_tail)
+        target(branch_eq, "status_at_zero", 0)
+        transmit(status_tail)
+        receive(0xD2, empty_tail)
+        target(branch_eq, "status_at_zero", 0)
+
+        # Only a valid host ACK reaches this point and changes the token filter.
+        emit(set_pins(complete, enables=complete, levels=complete))
+        label("listen_new_address")
+        receive(0x69, new_token_tail)
+        target(branch_eq, "listen_new_address", 0)
+        transmit(nak_address)  # Endpoint zero has no data pending after the transfer.
+        target(jump, "listen_new_address")
 
     if len(chunks) > 1:
         label("receive_in")
@@ -164,7 +198,7 @@ def _get_descriptor_transfer(request, descriptor):
         emit(sample_in(0), wait_clocks(period - 1))
     emit(sample_in(0))
     target(lambda address: 0xC80000 | (expected_register << 7) | address, "matched_byte")
-    target(jump, "fail")
+    target(jump, "fail" if new_address is None else "discard_packet")
     label("matched_byte")
     target(branch_eq, "expect_pid", sync)
     emit(data_read())
@@ -178,16 +212,28 @@ def _get_descriptor_transfer(request, descriptor):
     label("receive_end")
     emit(wait_clocks(10))
     branch_bus(0, "second_se0")
-    target(jump, "fail")
+    target(jump, "fail" if new_address is None else "discard_eop")
     label("second_se0")
     emit(wait_clocks(12))
     branch_bus(0, "receive_j")
-    target(jump, "fail")
+    target(jump, "fail" if new_address is None else "discard_eop")
     label("receive_j")
     emit(wait_clocks(12))
     branch_bus(1, "return")
-    label("fail")
-    emit(set_pins(error, enables=error, levels=error), HALT)
+    if new_address is None:
+        label("fail")
+        emit(set_pins(error, enables=error, levels=error), HALT)
+    else:
+        # On a mismatch, finish the foreign packet before returning to the caller.
+        label("discard_packet")
+        branch_bus(0, "discard_eop")
+        target(jump, "discard_packet")
+        label("discard_eop")
+        branch_bus(1, "receive_miss")
+        target(jump, "discard_eop")
+        label("receive_miss")
+        emit(load_byte(0))
+        target(jump, "return")
 
     return program.assemble(), bytes(references)
 
@@ -195,8 +241,16 @@ def _get_descriptor_transfer(request, descriptor):
 if __name__ == "__main__":
     import argparse
 
-    parser = argparse.ArgumentParser(description="Generate a low-speed GET_DESCRIPTOR upload.")
-    parser.add_argument("--device", action="store_true", help="Serve all 18 device descriptor bytes.")
+    parser = argparse.ArgumentParser(description="Generate a low-speed USB control-transfer upload.")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--device", action="store_true", help="Serve all 18 device descriptor bytes.")
+    mode.add_argument("--set-address", type=int, metavar="ADDRESS", help="Set a configured USB address.")
     args = parser.parse_args()
-    instructions, data = usb_ls_get_device_descriptor() if args.device else usb_ls_get_descriptor()
+    try:
+        if args.set_address is not None:
+            instructions, data = usb_ls_set_address(args.set_address)
+        else:
+            instructions, data = usb_ls_get_device_descriptor() if args.device else usb_ls_get_descriptor()
+    except ValueError as error:
+        parser.error(str(error))
     print_upload(instructions, data=data)

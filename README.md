@@ -1,8 +1,8 @@
 # Vicarius
 
-**A programmable serial protocol engine for Tiny Tapeout.** Upload a program to configure what the same eight pins do. Vicarius runs at 20 MHz, with 128 instruction slots and a 32-byte writable data buffer.
+**A programmable serial protocol engine for Tiny Tapeout.** Upload a program to configure what the same eight pins do. The capacity revision supports 256 instruction slots and 64 writable data bytes. The local regression runs at 20 MHz.
 
-[Architecture and ISA](docs/isa.md) · [Demo and bench guide](docs/bench.md) · [USB simulation guide](docs/usb.md) · [Verification](test/README.md) · [Tiny Tapeout datasheet](docs/info.md)
+[Architecture and ISA](docs/isa.md) · [RTL roadmap](docs/rtl-roadmap.md) · [Demo and bench guide](docs/bench.md) · [USB simulation guide](docs/usb.md) · [Verification](test/README.md) · [Tiny Tapeout datasheet](docs/info.md)
 
 ## Demonstrated protocols
 
@@ -12,9 +12,9 @@
 | I²C | 100 and 400 kHz | Emulates TMP117 startup and a scripted 25 → 80 → 25 °C temperature cycle. |
 | SPI | Modes 0–3, 100 kHz | Exchanges up to 10 bytes under one chip select and reports whether the full reply matched. |
 | PS/2 | Keyboard-to-host | Sends up to 32 scan-code bytes with odd parity and checks for host inhibit before each frame. |
-| Low-speed USB | 1.5 Mbit/s | Sends and receives packets and completes a fixed 18-byte device descriptor read in 8+8+2 bytes. |
+| Low-speed USB | 1.5 Mbit/s | Sends and receives packets. One upload handles SET_ADDRESS and an 18-byte device descriptor read at the assigned address. |
 
-All demos have been verified in digital simulation. The PS/2 and USB programs run on the frozen Verilog sources. The test suite checks the [RTL source hashes](test/rtl-freeze.sha256).
+All demos have been verified in digital simulation. The capacity revision accepts the legacy uploads used for PS/2 and USB. The original [RTL source hashes](test/rtl-freeze.sha256) record the earlier frozen design.
 
 ## Quick start
 
@@ -38,13 +38,13 @@ In Windows PowerShell, use `| Set-Content -Encoding ascii ps2.nibbles` in place 
 
 | Check | Status |
 | --- | --- |
-| RTL and assembler tests | 33 RTL and 3 assembler tests passed locally. The recorded GitHub run passed 23 RTL and 3 assembler tests before the USB tests were added. |
-| GDS and Tiny Tapeout precheck | Passed for commit `123857d`. |
-| Gate-level simulation | All 23 tests in commit `123857d` passed on the generated netlist. |
-| Datasheet and layout viewer | Passed for commit `123857d`. |
+| RTL and assembler tests | 36 RTL and 3 assembler tests passed locally at 20 MHz. The recorded GitHub run passed 33 RTL and 3 assembler tests. |
+| GDS and Tiny Tapeout precheck | Passed for commit `e240fa5`. |
+| Gate-level simulation | All 33 tests in commit `e240fa5` passed on the generated netlist. |
+| Datasheet and layout viewer | Passed for commit `e240fa5`. |
 | Physical bench | Pending. The protocol results above come from digital simulation. |
 
-GitHub results are from commit `123857d`. [Tests and waveforms](https://github.com/anonno-02/tt-protocol-emulator/actions/runs/48632300024) · [GDS and precheck](https://github.com/anonno-02/tt-protocol-emulator/actions/runs/48632300049) · [Datasheet PDF](https://github.com/anonno-02/tt-protocol-emulator/actions/runs/48632299895) · [Verification details](test/README.md)
+GitHub results are from commit `e240fa5`. [Tests and waveforms](https://github.com/anonno-02/tt-protocol-emulator/actions/runs/48721581043) · [GDS and precheck](https://github.com/anonno-02/tt-protocol-emulator/actions/runs/48721581420) · [Datasheet PDF](https://github.com/anonno-02/tt-protocol-emulator/actions/runs/48721581186) · [Verification details](test/README.md)
 
 ## Repository map
 

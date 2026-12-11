@@ -43,17 +43,21 @@ def _pack_reference(packet):
     return leading, groups + b"\x80"
 
 
+def endpoint_zero_token(pid, address):
+    crc = 0x1F
+    for index in range(11):
+        feedback = (crc ^ (address >> index)) & 1
+        crc = (crc >> 1) ^ (0x14 if feedback else 0)
+    return bytes((0x80, pid)) + (address | ((crc ^ 0x1F) << 11)).to_bytes(2, "little")
+
+
 def usb_ls_setup(address, request):
     """Return the program and wire references for an endpoint-zero SETUP."""
     if type(address) is not int or not 0 <= address <= 127:
         raise ValueError("USB address must be 0–127")
     if not isinstance(request, bytes) or len(request) != 8:
         raise ValueError("SETUP requires exactly eight request bytes")
-    crc = 0x1F
-    for index in range(11):
-        feedback = (crc ^ (address >> index)) & 1
-        crc = (crc >> 1) ^ (0x14 if feedback else 0)
-    token = bytes((0x80, 0x2D)) + (address | ((crc ^ 0x1F) << 11)).to_bytes(2, "little")
+    token = endpoint_zero_token(0x2D, address)
     data = bytes((0x80, DATA_PIDS["DATA0"])) + request + _crc16(request)
     token_start, token_reference = _pack_reference(token)
     data_start, data_reference = _pack_reference(data)

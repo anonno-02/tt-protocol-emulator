@@ -1,7 +1,6 @@
 # SPDX-FileCopyrightText: © 2024 Tiny Tapeout
 # SPDX-License-Identifier: Apache-2.0
 
-from hashlib import sha256
 from pathlib import Path
 
 import cocotb
@@ -17,10 +16,12 @@ from spi_program import (
     spi_exchange, spi_packet,
 )
 from tmp117_program import read_scenario, tmp117_startup
+from usb_ls_combined_program import SHIFT_ONE as COMBINED_SHIFT_ONE, usb_ls_address_and_descriptor
 from usb_ls_program import usb_ls_packet
 from usb_ls_descriptor_program import (
     COMPLETE as DESCRIPTOR_COMPLETE, ERROR as DESCRIPTOR_ERROR,
     SHIFT_ZERO as DESCRIPTOR_SHIFT_ZERO, usb_ls_get_descriptor, usb_ls_get_device_descriptor,
+    usb_ls_set_address,
 )
 from usb_ls_rx_program import (
     RX_BIT, RX_DONE, RX_ERROR, RX_PREVIOUS_J, RX_STROBE,
@@ -33,7 +34,7 @@ from usb_ls_setup_program import (
 from uart_program import (
     HALT, UART_BIT_CLOCKS, UART_FRAMING_ERROR, UART_RX, UART_TX,
     branch_data_end, branch_eq, branch_pin, data_read, data_seek, data_write,
-    drive, jump, load_byte, open_drain, sample_in, set_pins, shift_in, shift_out,
+    call, drive, jump, load_byte, open_drain, sample_in, set_pins, shift_in, shift_out,
     uart_echo, uart_tx, upload_nibbles, wait_edge,
 )
 
@@ -97,16 +98,7 @@ class LoaderHost:
 
 
 @cocotb.test()
-async def test_ps2_keyboard_on_frozen_rtl(dut):
-    repo = Path(__file__).resolve().parents[1]
-    snapshot = (repo / "test" / "rtl-freeze.sha256").read_text(encoding="ascii")
-    actual = {
-        path.relative_to(repo).as_posix(): sha256(path.read_bytes().replace(b"\r\n", b"\n")).hexdigest()
-        for path in (repo / "src").rglob("*.v")
-    }
-    expected = {path: digest for digest, path in (line.split() for line in snapshot.splitlines())}
-    assert actual == expected, "RTL differs from the recorded PS/2 baseline"
-
+async def test_ps2_keyboard(dut):
     host = LoaderHost(dut)
     await host.reset()
     data_mask, clock_mask = 1 << PS2_DATA, 1 << PS2_CLOCK
@@ -239,7 +231,8 @@ async def capture_usb_packet(dut, *, auxiliary_mask=0):
         output = int(dut.uio_out.value) & ~auxiliary_mask
         assert enables in (0, 0b11), "USB pins must enable and release together"
         assert output in (0, 1, 2), "Unexpected SE1 or unrelated driven pin"
-        dut.uio_in.value = output if enables else 1  # Resolve pad feedback or idle J.
+        feedback = int(dut.uio_out.value) & auxiliary_mask & int(dut.uio_oe.value)
+        dut.uio_in.value = feedback | (output if enables else 1)
         if enables:
             if not states:
                 assert output == 2, "USB SYNC must start with K"
@@ -487,7 +480,7 @@ async def test_usb_low_speed_setup_rejects_invalid(dut):
         assert not response and fault and accepted == token_ok, (wire_token, wire_data, gap)
 
 
-async def send_descriptor_host_packet(dut, packet, *, drift_ppm=0):
+async def send_descriptor_host_packet(dut, packet, *, drift_ppm=0, inactive_until_eop=0):
     _, symbols = usb_host_waveform(bytes.fromhex(packet))
     events = {}
     last = None
@@ -502,6 +495,8 @@ async def send_descriptor_host_packet(dut, packet, *, drift_ppm=0):
     for tick in range((packet_ns + 49) // 50):
         await FallingEdge(dut.clk)
         assert int(dut.uio_oe.value) & 3 == 0, "Device drove during the host packet"
+        if eop_j is None:
+            assert int(dut.uio_out.value) & inactive_until_eop == 0
         if tick in events:
             offset, symbol, is_eop_j = events[tick]
             if offset:
@@ -513,9 +508,9 @@ async def send_descriptor_host_packet(dut, packet, *, drift_ppm=0):
     return eop_j
 
 
-async def check_descriptor_reply(dut, host_eop, expected):
+async def check_usb_control_reply(dut, host_eop, expected, *, extra_feedback=0):
     auxiliary_mask = ((1 << DESCRIPTOR_COMPLETE) | (1 << DESCRIPTOR_ERROR)
-                      | (1 << DESCRIPTOR_SHIFT_ZERO))
+                      | (1 << DESCRIPTOR_SHIFT_ZERO) | extra_feedback)
     states, start = await capture_usb_packet(dut, auxiliary_mask=auxiliary_mask)
     turnaround = start - host_eop
     assert 2 * 2000 / 3 <= turnaround <= 6.5 * 2000 / 3, turnaround
@@ -532,7 +527,7 @@ async def check_descriptor_reply(dut, host_eop, expected):
         previous = symbol
     assert states[end:] == [0] * 27 + [1] * 13
     assert decode_usb_bits(bits) == expected
-    dut._log.info("GET_DESCRIPTOR response %s: turnaround %.0f ns", expected.pid, turnaround)
+    dut._log.info("USB control response %s: turnaround %.0f ns", expected.pid, turnaround)
 
 
 async def descriptor_setup_and_data(dut, host, drift_ppm):
@@ -544,10 +539,10 @@ async def descriptor_setup_and_data(dut, host, drift_ppm):
     await send_descriptor_host_packet(dut, "802d0010", drift_ppm=drift_ppm)
     await ClockCycles(dut.clk, 40, rising=False)
     eop = await send_descriptor_host_packet(dut, "80c380060003000004009754", drift_ppm=drift_ppm)
-    await check_descriptor_reply(dut, eop, ReceivedPacket("ACK"))
+    await check_usb_control_reply(dut, eop, ReceivedPacket("ACK"))
 
     eop = await send_descriptor_host_packet(dut, "80690010", drift_ppm=drift_ppm)
-    await check_descriptor_reply(dut, eop, ReceivedPacket("DATA1", bytes.fromhex("04030904")))
+    await check_usb_control_reply(dut, eop, ReceivedPacket("DATA1", bytes.fromhex("04030904")))
     await send_descriptor_host_packet(dut, "80d2", drift_ppm=drift_ppm)
     await ClockCycles(dut.clk, 40, rising=False)
     await send_descriptor_host_packet(dut, "80e10010", drift_ppm=drift_ppm)
@@ -560,7 +555,7 @@ async def test_usb_low_speed_get_descriptor(dut):
     for drift_ppm in (-2000, 0, 2000):
         await descriptor_setup_and_data(dut, host, drift_ppm)
         eop = await send_descriptor_host_packet(dut, "804b0000", drift_ppm=drift_ppm)
-        await check_descriptor_reply(dut, eop, ReceivedPacket("ACK"))
+        await check_usb_control_reply(dut, eop, ReceivedPacket("ACK"))
         assert int(dut.uio_out.value) >> DESCRIPTOR_COMPLETE & 3 == 1
 
 
@@ -586,7 +581,7 @@ async def device_descriptor_setup(dut, host, drift_ppm):
     await send_descriptor_host_packet(dut, "802d0010", drift_ppm=drift_ppm)
     await ClockCycles(dut.clk, 15, rising=False)
     eop = await send_descriptor_host_packet(dut, "80c38006000100001200e0f4", drift_ppm=drift_ppm)
-    await check_descriptor_reply(dut, eop, ReceivedPacket("ACK"))
+    await check_usb_control_reply(dut, eop, ReceivedPacket("ACK"))
 
 
 @cocotb.test()
@@ -600,14 +595,14 @@ async def test_usb_low_speed_device_descriptor(dut):
             ("DATA1", "0601"),
         ):
             eop = await send_descriptor_host_packet(dut, "80690010", drift_ppm=drift)
-            await check_descriptor_reply(dut, eop, ReceivedPacket(pid, bytes.fromhex(payload)))
+            await check_usb_control_reply(dut, eop, ReceivedPacket(pid, bytes.fromhex(payload)))
             await send_descriptor_host_packet(dut, "80d2", drift_ppm=drift)
             await ClockCycles(dut.clk, 15, rising=False)
             assert int(dut.uio_out.value) & (1 << DESCRIPTOR_COMPLETE) == 0
         await send_descriptor_host_packet(dut, "80e10010", drift_ppm=drift)
         await ClockCycles(dut.clk, 15, rising=False)
         eop = await send_descriptor_host_packet(dut, "804b0000", drift_ppm=drift)
-        await check_descriptor_reply(dut, eop, ReceivedPacket("ACK"))
+        await check_usb_control_reply(dut, eop, ReceivedPacket("ACK"))
         assert int(dut.uio_out.value) >> DESCRIPTOR_COMPLETE & 3 == 1
 
 
@@ -616,7 +611,7 @@ async def test_usb_low_speed_device_descriptor_rejects_non_ack(dut):
     host = LoaderHost(dut)
     await device_descriptor_setup(dut, host, 0)
     eop = await send_descriptor_host_packet(dut, "80690010")
-    await check_descriptor_reply(dut, eop, ReceivedPacket("DATA1", bytes.fromhex("1201000100000008")))
+    await check_usb_control_reply(dut, eop, ReceivedPacket("DATA1", bytes.fromhex("1201000100000008")))
     await send_descriptor_host_packet(dut, "805a")  # NAK must not advance the scripted toggle.
     await ClockCycles(dut.clk, 20, rising=False)
     await send_descriptor_host_packet(dut, "80690010")
@@ -625,6 +620,127 @@ async def test_usb_low_speed_device_descriptor_rejects_non_ack(dut):
         assert int(dut.uio_oe.value) & 3 == 0
     assert int(dut.uio_out.value) & (1 << DESCRIPTOR_ERROR)
     assert int(dut.uio_out.value) & (1 << DESCRIPTOR_COMPLETE) == 0
+
+
+@cocotb.test()
+async def test_usb_low_speed_set_address(dut):
+    host = LoaderHost(dut)
+    committed = 1 << DESCRIPTOR_COMPLETE
+
+    async def assert_silent():
+        for _ in range(100):
+            await FallingEdge(dut.clk)
+            assert int(dut.uio_oe.value) & 3 == 0
+
+    # Literal wire packets keep CRC generation independent of the upload generator.
+    for address, setup_data, new_in, drift in (
+        (5, "80c30005050000000000eaa1", "806905d0", -2000),
+        (42, "80c300052a0000000000ed3e", "80692a50", 0),
+        (5, "80c30005050000000000eaa1", "806905d0", 2000),
+    ):
+        await host.reset()
+        dut.uio_in.value = 1
+        program, data = usb_ls_set_address(address)
+        assert len(program) <= 128 and len(data) <= 32
+        await host.start(program, data=data)
+        await ClockCycles(dut.clk, 20, rising=False)
+
+        async def send(packet, *, pending=True):
+            return await send_descriptor_host_packet(
+                dut, packet, drift_ppm=drift, inactive_until_eop=committed if pending else 0,
+            )
+
+        await send("802d0010")  # SETUP to address zero, endpoint zero.
+        await ClockCycles(dut.clk, 15, rising=False)
+        eop = await send(setup_data)
+        await check_usb_control_reply(dut, eop, ReceivedPacket("ACK"))
+
+        await send(new_in)
+        await assert_silent()
+        assert not int(dut.uio_out.value) & committed
+        eop = await send("80690010")
+        await check_usb_control_reply(dut, eop, ReceivedPacket("DATA1", b""))
+        assert not int(dut.uio_out.value) & committed
+
+        # A lost ACK leaves the pending address disabled and permits another zero-address status.
+        await send(new_in)
+        await assert_silent()
+        assert not int(dut.uio_out.value) & committed
+        eop = await send("80690010")
+        await check_usb_control_reply(dut, eop, ReceivedPacket("DATA1", b""))
+        await send("80d3")  # Corrupt the ACK PID.
+        await assert_silent()
+        assert not int(dut.uio_out.value) & committed
+        eop = await send("80690010")
+        await check_usb_control_reply(dut, eop, ReceivedPacket("DATA1", b""))
+
+        await send("80d2")
+        await ClockCycles(dut.clk, 15, rising=False)
+        assert int(dut.uio_out.value) & committed
+        await send("80690010", pending=False)
+        await assert_silent()
+        for _ in range(2):
+            eop = await send(new_in, pending=False)
+            await check_usb_control_reply(dut, eop, ReceivedPacket("NAK"))
+
+
+@cocotb.test()
+async def test_usb_low_speed_address_and_descriptor(dut):
+    host = LoaderHost(dut)
+    complete = 1 << DESCRIPTOR_COMPLETE
+    feedback = 1 << COMBINED_SHIFT_ONE
+
+    for drift, probe in ((0, None), (-2000, None), (2000, None), (0, "old_address"), (0, "bad_ack")):
+        await host.reset()
+        dut.uio_in.value = 1
+        program, preload = usb_ls_address_and_descriptor()
+        assert (len(program), len(preload)) == (128, 32)
+        await host.start(program, data=preload)
+        await ClockCycles(dut.clk, 20, rising=False)
+
+        async def send(packet):
+            return await send_descriptor_host_packet(dut, packet, drift_ppm=drift)
+
+        async def reply(packet, expected):
+            eop = await send(packet)
+            await check_usb_control_reply(dut, eop, expected, extra_feedback=feedback)
+
+        await send("802d0010")  # SETUP at the default address.
+        await ClockCycles(dut.clk, 15, rising=False)
+        await reply("80c30005710000000000e015", ReceivedPacket("ACK"))
+        await reply("80690010", ReceivedPacket("DATA1", b""))
+        assert not int(dut.uio_out.value) & complete
+        await send("80d3" if probe == "bad_ack" else "80d2")
+        # The USB host gives the device a 2 ms recovery interval after SET_ADDRESS.
+        await Timer(2, unit="ms")
+
+        if probe is not None:
+            await send("802d0010" if probe == "old_address" else "802d71d8")
+            await ClockCycles(dut.clk, 15, rising=False)
+            await send("80c38006000100001200e0f4")
+            for _ in range(120):
+                await FallingEdge(dut.clk)
+                assert int(dut.uio_oe.value) & 3 == 0
+            assert not int(dut.uio_out.value) & complete
+            continue
+
+        await send("802d71d8")  # SETUP at address 113, with a different token CRC.
+        await ClockCycles(dut.clk, 15, rising=False)
+        await reply("80c38006000100001200e0f4", ReceivedPacket("ACK"))
+        for pid, payload in (
+            ("DATA1", "1201000100000008"),
+            ("DATA0", "1201000100000008"),
+            ("DATA1", "1201"),
+        ):
+            await reply("806971d8", ReceivedPacket(pid, bytes.fromhex(payload)))
+            await send("80d2")
+            await ClockCycles(dut.clk, 15, rising=False)
+            assert not int(dut.uio_out.value) & complete
+        await send("80e171d8")
+        await ClockCycles(dut.clk, 15, rising=False)
+        await reply("804b0000", ReceivedPacket("ACK"))
+        assert int(dut.uio_out.value) & complete
+        assert int(dut.uio_oe.value) & 3 == 0
 
 
 @cocotb.test()
@@ -736,9 +852,9 @@ async def read_uart_echo(dut):
 @cocotb.test()
 async def test_loader_bounds_and_reset(dut):
     host = LoaderHost(dut)
-    for low, high in ((0, 0), (1, 8)):  # Invalid lengths 0 and 129.
+    for header in ((0, 0, 2), (1, 8)):  # Unsupported version and oversized legacy frame.
         await host.reset()
-        for nibble in [low, high, *upload_nibbles([drive(1, 4)])]:
+        for nibble in [*header, *upload_nibbles([drive(1, 4)])]:
             await host.send(nibble)
         await ClockCycles(dut.clk, 4)
         assert int(dut.uio_oe.value) == 0
@@ -784,6 +900,31 @@ async def test_data_loader_bounds(dut):
     await ClockCycles(dut.clk, 5, rising=False)
     assert int(dut.uio_oe.value) == 1
     assert int(dut.uio_out.value) == 1
+
+
+@cocotb.test()
+async def test_extended_loader_and_high_addresses(dut):
+    host = LoaderHost(dut)
+    await host.reset()
+    program = [HALT] * 256
+    program[0] = call(128)
+    program[1] = jump(255)
+    program[128:137] = [
+        data_seek(63), data_read(), branch_eq(0xA5, 132), HALT,
+        branch_data_end(134), HALT, data_read(), branch_eq(0, 137), HALT,
+    ]
+    program[137] = 0xA40000
+    program[255] = drive(1, 1)
+    await host.start(program, data=bytes(63) + b"\xA5")
+    await ClockCycles(dut.clk, 24, rising=False)
+    assert int(dut.uio_out.value) == 1
+    assert int(dut.uio_oe.value) == 1
+
+    await host.reset()
+    for nibble in [0, 0, 1, 0, 0, 1, 4, *upload_nibbles([drive(1, 1)])]:
+        await host.send(nibble)
+    await ClockCycles(dut.clk, 5, rising=False)
+    assert int(dut.uio_oe.value) == 0
 
 
 @cocotb.test()

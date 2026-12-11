@@ -19,6 +19,14 @@ def _read_frame(path):
     if len(frame) < 3:
         raise ValueError("Missing word count or run nibble")
     word_count = frame[0] | (frame[1] << 4)
+    if word_count == 0:
+        if len(frame) < 8 or frame[2] != 1:
+            raise ValueError("Invalid extended frame header")
+        word_count = 1 + (frame[3] | (frame[4] << 4))
+        data_count = frame[5] | (frame[6] << 4)
+        if data_count > 64 or len(frame) != 8 + 6 * word_count + 2 * data_count or frame[-1] != 0xA:
+            raise ValueError("Invalid extended frame length or RUN nibble")
+        return frame
     program_end = 2 + 6 * word_count
     if not 1 <= word_count <= 128 or len(frame) <= program_end:
         raise ValueError("Expected a count of 1–128 words followed by six nibbles per word")
@@ -96,4 +104,4 @@ def load_vicarius(path, timeout_us=100_000):
             print("Could not reset Vicarius after upload failure:", reset_error)
         raise
 
-    return frame[0] | (frame[1] << 4)
+    return 1 + (frame[3] | (frame[4] << 4)) if frame[:2] == [0, 0] else frame[0] | (frame[1] << 4)

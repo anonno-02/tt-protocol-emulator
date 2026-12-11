@@ -9,6 +9,8 @@ HALT = 0
 UART_BIT_CLOCKS = 174
 UART_TX, UART_RX, UART_FRAMING_ERROR = 0, 1, 2
 DATA_BUFFER_BYTES = 32
+MAX_DATA_BYTES = 64
+LEGACY_PROGRAM_WORDS = 128
 
 
 def drive(level, clocks, pin=0):
@@ -46,8 +48,8 @@ def set_pins(mask, *, enables, levels):
 
 
 def branch_pin(pin, level, target):
-    if pin not in range(8) or level not in (0, 1) or not 0 <= target < 128:
-        raise ValueError("BRANCH_PIN requires pin 0–7, level 0 or 1 and a target address 0–127")
+    if pin not in range(8) or level not in (0, 1) or not 0 <= target < MAX_PROGRAM_WORDS:
+        raise ValueError("BRANCH_PIN requires pin 0–7, level 0 or 1 and a target address 0–255")
     return 0x300000 | (pin << 17) | (level << 16) | target
 
 
@@ -95,17 +97,17 @@ def branch_byte(mask, value, target):
 
 
 def branch_eq(value, target):
-    if not 0 <= value <= 0xFF or not 0 <= target < 128:
-        raise ValueError("BRANCH_EQ requires a byte and a target address 0–127")
+    if not 0 <= value <= 0xFF or not 0 <= target < MAX_PROGRAM_WORDS:
+        raise ValueError("BRANCH_EQ requires a byte and a target address 0–255")
     if target < 64:
         return 0x700000 | (value << 6) | target
-    return 0x780000 | (value << 7) | target
+    return 0x780000 | (value << 7) | (target & 0x7F) | ((target & 0x80) << 8)
 
 
 def branch_bit(bit, level, target):
     if bit not in range(8) or level not in (0, 1) or not 0 <= target < MAX_PROGRAM_WORDS:
-        raise ValueError("BRANCH_BIT requires bit 0–7, level 0 or 1 and a target address 0–127")
-    return 0xE00000 | (bit << 8) | (level << 7) | target
+        raise ValueError("BRANCH_BIT requires bit 0–7, level 0 or 1 and a target address 0–255")
+    return 0xE00000 | (bit << 8) | (level << 7) | (target & 0x7F) | ((target & 0x80) << 4)
 
 
 def wait_clocks(clocks):
@@ -121,8 +123,8 @@ def load_byte(value):
 
 
 def data_seek(address):
-    if not isinstance(address, int) or not 0 <= address < DATA_BUFFER_BYTES:
-        raise ValueError("DATA_SEEK requires a buffer address 0–31")
+    if not isinstance(address, int) or not 0 <= address < MAX_DATA_BYTES:
+        raise ValueError("DATA_SEEK requires a buffer address 0–63")
     return 0x8C0000 | address
 
 
@@ -135,14 +137,14 @@ def data_write():
 
 
 def branch_data_end(target):
-    if not isinstance(target, int) or not 0 <= target < 128:
-        raise ValueError("BRANCH_DATA_END requires a target address 0–127")
+    if not isinstance(target, int) or not 0 <= target < MAX_PROGRAM_WORDS:
+        raise ValueError("BRANCH_DATA_END requires a target address 0–255")
     return 0x8E0000 | target
 
 
 def jump(target):
     if not isinstance(target, int) or not 0 <= target < MAX_PROGRAM_WORDS:
-        raise ValueError("JUMP requires a target address 0–127")
+        raise ValueError("JUMP requires a target address 0–255")
     return 0xA00000 | target
 
 
@@ -204,32 +206,38 @@ def uart_echo():
     return program.assemble()
 
 
-def upload_nibbles(program, *, data=()):
+def upload_nibbles(program, *, data=(), extended=False):
     if not 1 <= len(program) <= MAX_PROGRAM_WORDS:
         raise ValueError(f"Program uses {len(program)} instruction slots (requires 1–{MAX_PROGRAM_WORDS})")
     data = tuple(data)
-    if len(data) > DATA_BUFFER_BYTES or any(
+    if len(data) > MAX_DATA_BYTES or any(
         not isinstance(byte, int) or not 0 <= byte <= 0xFF for byte in data
     ):
-        raise ValueError("Data must contain up to 32 byte values")
-    nibbles = [len(program) & 0xF, len(program) >> 4]
+        raise ValueError("Data must contain up to 64 byte values")
+    extended = extended or len(program) > LEGACY_PROGRAM_WORDS or len(data) > DATA_BUFFER_BYTES
+    length = len(program) - int(extended)
+    nibbles = [length & 0xF, length >> 4]
+    if extended:
+        nibbles = [0, 0, 1, *nibbles, len(data) & 0xF, len(data) >> 4]
     for word in program:
         if not 0 <= word <= 0xFFFFFF:
             raise ValueError("Instructions must fit in 24 bits")
         nibbles.extend((word >> shift) & 0xF for shift in range(0, 24, 4))
     if data:
-        nibbles.extend((0xB, len(data) & 0xF, len(data) >> 4))
+        if not extended:
+            nibbles.extend((0xB, len(data) & 0xF, len(data) >> 4))
         for byte in data:
             nibbles.extend((byte & 0xF, byte >> 4))
     return nibbles + [0xA]
 
 
-def print_upload(program, *, data=()):
+def print_upload(program, *, data=(), extended=False):
     """Write a loader frame on stdout and its instruction usage on stderr."""
-    frame = upload_nibbles(program, data=data)
+    frame = upload_nibbles(program, data=data, extended=extended)
     used = len(program)
-    free = MAX_PROGRAM_WORDS - used
-    print(f"Instructions: {used}/{MAX_PROGRAM_WORDS} slots used ({free} free)", file=sys.stderr)
+    capacity = MAX_PROGRAM_WORDS if frame[:2] == [0, 0] else LEGACY_PROGRAM_WORDS
+    free = capacity - used
+    print(f"Instructions: {used}/{capacity} slots used ({free} free)", file=sys.stderr)
     print(" ".join(f"{nibble:X}" for nibble in frame))
 
 

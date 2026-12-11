@@ -9,8 +9,8 @@ Vicarius runs one uploaded program at a time. The [loader](../src/loader.v) rece
 ```mermaid
 flowchart LR
     host["Host"] --> loader["Nibble loader"]
-    loader --> program["128 × 24-bit program store"]
-    loader --> data["32-byte data buffer"]
+  loader --> program["256 × 24-bit program store"]
+  loader --> data["64-byte data buffer"]
     program --> engine["20 MHz instruction engine"]
     engine <--> data
     engine <--> pads["8 bidirectional pins"]
@@ -31,9 +31,23 @@ Hold `LOAD_REQ` low during reset. To send a nibble, set `ui_in[3:0]`, toggle `ui
 
 Multi-nibble fields are sent least significant nibble first. The loader acknowledges each received nibble. Reset releases the eight pins and enables another upload. [Board loader](../examples/demoboard_loader.py)
 
+An extended frame starts with the nibbles `0 0 1`, followed by two nibbles for the instruction count minus one, two for the data byte count, the instruction words, the data bytes, and the RUN nibble `A`. The limits are 256 instruction words and 64 data bytes. A zero data count omits the data bytes. The generator automatically uses this format for larger uploads. Use `extended=True` when a smaller upload needs the expanded data address space.
+
 ## Instruction set
 
 Instructions are 24 bits wide. Bit 23 is the most significant bit. Branch destinations are zero-based addresses within the uploaded program. Unsupported encodings and out-of-range destinations stop execution.
+
+Extended frames enable the following address bits. The low seven target bits stay in bits 6–0. The short forms of `BRANCH_BYTE` and `BRANCH_EQ` retain their existing ranges.
+
+| Instruction | Bit carrying target bit 7 |
+| --- | ---: |
+| BRANCH_PIN, BRANCH_DATA_END, JUMP, CALL, BRANCH_TIMER, BRANCH_ELAPSED | 7 |
+| BRANCH_EQ long form | 15 |
+| BRANCH_SCRATCH | 10 |
+| BRANCH_PINS | 9 |
+| BRANCH_BIT | 11 |
+
+Extended `DATA_SEEK` uses bits 5–0. The buffer pointer saturates at 64 in extended mode or 32 in legacy mode. Reads at that boundary return zero and writes have no effect.
 
 ### Pins and shifts
 
@@ -106,8 +120,7 @@ shift_out(0, bits=8, clock_pin=7, data_pin=5, lsb_first=True)
 ## Data buffer
 
 The data pointer starts at zero on RUN. Preloaded bytes start at address 0.
-Each DATA_READ or DATA_WRITE advances the pointer by one up to 32. At 32 it
-stays there, reads return zero, and writes have no effect. Writing to an address
+Each DATA_READ or DATA_WRITE advances the pointer by one up to the frame's buffer limit. Writing to an address
 extends the end of the written data if necessary. Unwritten addresses read as
 zero, including gaps before the end. Reset empties the buffer.
 

@@ -46,10 +46,10 @@ def test_assembler_reports_invalid_names_and_targets():
 
 def test_slot_limit_and_stderr_report(capsys):
     program = Assembler()
-    program.emit(*([HALT] * 128))
-    assert len(program.assemble()) == 128
+    program.emit(*([HALT] * 256))
+    assert len(program.assemble()) == 256
     program.emit(HALT)
-    with pytest.raises(ValueError, match="129 instruction slots"):
+    with pytest.raises(ValueError, match="257 instruction slots"):
         program.assemble()
 
     print_upload([HALT], data=b"\xF0")

@@ -14,6 +14,8 @@ python test/usb_ls_rx_program.py > usb_receive.nibbles
 python test/usb_ls_setup_program.py 8006000100000800 --address 0 > usb_setup.nibbles
 python test/usb_ls_descriptor_program.py > usb_descriptor.nibbles
 python test/usb_ls_descriptor_program.py --device > usb_device_descriptor.nibbles
+python test/usb_ls_descriptor_program.py --set-address 5 > usb_set_address.nibbles
+python test/usb_ls_combined_program.py > usb_address_and_descriptor.nibbles
 ```
 
 | Program | Used of 128 slots | Free slots |
@@ -23,6 +25,8 @@ python test/usb_ls_descriptor_program.py --device > usb_device_descriptor.nibble
 | Low-speed USB configured SETUP transaction | 124 | 4 |
 | Low-speed USB GET_DESCRIPTOR language-ID control read | 101 | 27 |
 | Low-speed USB GET_DESCRIPTOR 18-byte device control read | 128 | 0 |
+| Low-speed USB SET_ADDRESS status and address switch | 107 | 21 |
+| Low-speed USB SET_ADDRESS and 18-byte device descriptor in one upload | 128 | 0 |
 
 ## Packet transmission
 
@@ -82,3 +86,70 @@ Use `usb_device_descriptor.nibbles` for the device descriptor request with `wVal
 The host ACKs each data packet. It then sends OUT and zero-length DATA1 for status. Vicarius replies with ACK, releases the bus, and raises completion on `uio[4]`. Cocotb reconstructs all 18 bytes, verifies each toggle and packet CRC, and measures all five device response turnarounds at 2.41–2.72 µs across nominal and ±0.2% host rates. An unexpected handshake raises the error output instead of advancing the scripted transfer.
 
 Each descriptor upload handles one fixed control read. The device descriptor uses simulation fixture identifiers. Retries and general enumeration remain pending.
+
+## SET_ADDRESS
+
+The SET_ADDRESS upload uses **107 instruction slots and 25 of 32 buffer bytes**. It starts at address zero, endpoint zero, and accepts a SET_ADDRESS request for the destination chosen when building the image. For address 5, the request bytes are `00 05 05 00 00 00 00 00`.
+
+| Stage | Host | Vicarius |
+| --- | --- | --- |
+| Setup | SETUP and request DATA0 at address zero | ACK |
+| Status | IN at address zero | Zero-length DATA1 |
+| Commit | ACK of the status DATA1 | Enables the new address and raises `uio[4]` |
+| Address probe | IN at endpoint zero | Ignores address zero and replies with NAK at the new address |
+
+The test uses addresses 5 and 42 and checks that early probes get no reply, a corrupt ACK leaves the change pending, and a valid ACK enables the new address. Responses began 2.46–2.77 µs after the host packet's SE0-to-J edge at nominal and ±0.2% host rates.
+
+The generator can build images for 103 of the 127 nonzero addresses. The byte-oriented receiver requires byte-aligned reference packets and reserves two byte values for framing. The probe only checks address selection. Enumeration and hardware validation remain pending. [USB 2.0 specification, §§9.2.6.3 and 9.4.6](https://www.usb.org/document-library/usb-20-specification)
+
+## SET_ADDRESS followed by the full device descriptor
+
+The combined image uses **128 instruction slots and 32 buffer bytes**. One upload accepts SET_ADDRESS for address **113** at address zero, returns zero-length DATA1 at address zero, and switches its packet references after receiving the host ACK. Then it accepts the 18-byte GET_DESCRIPTOR at address 113 and completes its data and status stages without a reload.
+
+| IN reply | PID | Descriptor bytes |
+| --- | --- | --- |
+| First | DATA1 | `12 01 00 01 00 00 00 08` |
+| Second | DATA0 | `12 01 00 01 00 00 00 08` |
+| Third | DATA1 | `12 01` |
+
+The initial prototype required 147 instructions. In the compact version, a marker bit in the shift register counts the bits of each receive and transmit byte. The transmitter inserts the marker using high feedback on `uio[6]`, then shifts in zeros using low feedback on `uio[7]`. Both long descriptor packets share their payload and CRC bytes, so changing the toggle only requires changing the PID in the transmit template. The program still checks incoming wire references, including the token and data CRCs.
+
+Cocotb verifies the full sequence at nominal and ±0.2% host rates. All seven device responses start 2.11–2.42 µs after the host packet's SE0-to-J edge. The final ACK ends the transfer, releases the bus, and leaves `uio[4]` high. The image handles a fixed address and descriptor fixture. An unexpected packet halts the script, and USB hardware and enumeration remain unverified.
+
+## Configuration descriptor fit check
+
+The trial added an 18-byte GET_DESCRIPTOR request for configuration index zero at address 113, after the device descriptor's status stage. The response contained a nine-byte configuration descriptor and one nine-byte vendor-specific interface descriptor with zero additional endpoints. The trial budget covered all three data packets and the status handshake. Two of the configuration packets needed one partial wire byte after USB bit stuffing. [USB 2.0 specification, §§9.6.3 and 9.6.5](https://www.usb.org/document-library/usb-20-specification)
+
+| Combined layout | Instruction slots | Preload bytes |
+| --- | ---: | ---: |
+| Verified SET_ADDRESS and device descriptor | 128 | 32 |
+| Configuration extension with in-place template updates | 210 | 32 |
+| Configuration extension with packed pairs of writes | 187 | 32 |
+| Configuration extension with optimized writes and overlapping packet storage | 182 | 32 |
+
+The packed prototype reused the receiver, transmitter, and descriptor control flow. It repurposed the device descriptor buffer for the configuration packets and used two reserved values to encode a final single wire symbol.
+
+The overlap trial placed the short last packet within the preceding long packet's buffer and searched configurations and placements for the cheapest sequence of byte writes. It let the generator rewrite an unchanged byte when doing so removed a seek or enabled a paired write. The best of 2,801 measured layouts needed **182 instruction words**, 54 above the hardware limit. A host-side decoder validated all six encoded data packets and CRCs for that fixture. The assembler rejected the combined layout, so the full sequence has no cocotb result.
+
+### Streaming the packets from program memory
+
+The streaming trial replaced the six descriptor transmit templates with literal groups in the instruction stream. The generator precomputed CRC-16 and bit stuffing for the fixed descriptors. At runtime, the engine used pad feedback to generate the NRZI line transitions and sent the end-of-packet sequence. The receive side still updated the request references when the expected address or request changed.
+
+| Combined streaming layout | Instruction slots | Preload bytes |
+| --- | ---: | ---: |
+| Six-bit groups | 229 | 29 |
+| Seven-bit groups with one shared literal pair | 216 | 28 |
+
+Cocotb decoded an ACK and all six descriptor packets in isolation for both layouts. It checked the payloads, PIDs, CRCs, and end-of-packet waveforms. The full seven-bit program was **88 instructions over budget** and was rejected by the assembler. Streaming saved buffer space, but the instructions that supply the packet bits cost more than the in-place updates in the 182-word prototype.
+
+### Table-driven control sequence
+
+The table-driven trial reused one receive-IN, transmit-data, receive-ACK loop for both descriptor reads. SET_ADDRESS kept its zero-length IN status stage. The smallest version packed the descriptor selection and packet schedule into one scratch byte. Each valid host ACK shifted the schedule to select the next data packet or the OUT status stage. The receive references and transmit packet bytes still shared the same 32-byte buffer.
+
+| Combined sequencer | Instruction slots | Preload bytes |
+| --- | ---: | ---: |
+| Two-bit command table | 190 | 32 |
+| One-bit advance with a separate descriptor flag | 184 | 32 |
+| One-bit advance with the descriptor flag packed into the schedule | 181 | 32 |
+
+A 119-word descriptor-only probe verified the shared loop in cocotb. It returned 8+8+2 bytes as DATA1, DATA0, DATA1, then ACKed the status packet. The full prototype still exceeded the limit by **53 words**. The assembler rejected it, so the three-transfer sequence has no cocotb result.

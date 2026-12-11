@@ -1,6 +1,6 @@
 """Build Vicarius instruction words with named pins and symbolic targets."""
 
-MAX_PROGRAM_WORDS = 128
+MAX_PROGRAM_WORDS = 256
 
 
 class Assembler:
