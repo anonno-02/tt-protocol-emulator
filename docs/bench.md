@@ -1,6 +1,8 @@
 # Demos and bench guide
 
-[Project overview](../README.md) · [Instruction reference](isa.md) · [Verification](../test/README.md)
+[Project overview](../README.md) · [Instruction reference](isa.md) · [Verification](../test/README.md) · [USB simulation guide](usb.md)
+
+The demos below have been verified in digital simulation. Physical board and Arduino bench checks are pending.
 
 ## Generate an upload file
 
@@ -37,6 +39,8 @@ py -3 test/tmp117_program.py --scenario examples/fan_cycle.toml | Set-Content -E
 | SPI buffered modes 1 and 3 | 99 | 29 |
 | PS/2 keyboard transmitter | 92 | 36 |
 | [Buffered transmit example](isa.md#assemble-a-program) | 6 | 122 |
+
+For low-speed USB generators and their instruction budgets, see the [USB simulation guide](usb.md#generate-an-upload-file).
 
 ## Wire the demo
 
@@ -98,5 +102,3 @@ The controller sends bytes MSB-first at 100 kHz within each byte. The buffered p
 ### PS/2
 
 The generator example sends the set-2 make and break sequence for A. The device transmits each byte LSB-first in an 11-bit frame with a low start bit, odd parity, and a high stop bit. The receiver samples DATA on each falling CLOCK edge. Clock low lasts 30 µs at 20 MHz. The program waits for both lines to be high for at least 50 µs before each frame. The example covers device-to-host bytes and host inhibit before transmission. [PS/2 framing and timing](https://digilent.com/reference/_media/pmod%3Apmod%3ApmodPS2_rm.pdf#page=2)
-
-The protocol waveforms are verified in digital simulation. Physical board and Arduino bench checks are pending.

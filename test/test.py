@@ -6,7 +6,7 @@ from pathlib import Path
 
 import cocotb
 from cocotb.clock import Clock
-from cocotb.triggers import ClockCycles, FallingEdge
+from cocotb.triggers import ClockCycles, FallingEdge, Timer
 from cocotb.utils import get_sim_time
 
 from assembler import Assembler
@@ -17,6 +17,19 @@ from spi_program import (
     spi_exchange, spi_packet,
 )
 from tmp117_program import read_scenario, tmp117_startup
+from usb_ls_program import usb_ls_packet
+from usb_ls_descriptor_program import (
+    COMPLETE as DESCRIPTOR_COMPLETE, ERROR as DESCRIPTOR_ERROR,
+    SHIFT_ZERO as DESCRIPTOR_SHIFT_ZERO, usb_ls_get_descriptor, usb_ls_get_device_descriptor,
+)
+from usb_ls_rx_program import (
+    RX_BIT, RX_DONE, RX_ERROR, RX_PREVIOUS_J, RX_STROBE,
+    ReceivedPacket, decode_usb_bits, usb_ls_receiver,
+)
+from usb_ls_setup_program import (
+    ERROR as SETUP_ERROR, PREVIOUS_J as SETUP_PREVIOUS_J, TOKEN_OK as SETUP_TOKEN_OK,
+    usb_ls_setup,
+)
 from uart_program import (
     HALT, UART_BIT_CLOCKS, UART_FRAMING_ERROR, UART_RX, UART_TX,
     branch_data_end, branch_eq, branch_pin, data_read, data_seek, data_write,
@@ -152,6 +165,467 @@ async def test_ps2_keyboard_on_frozen_rtl(dut):
             break
     else:
         raise AssertionError(f"PS/2 transmitter did not finish: received {bytes(received).hex(' ')}")
+
+@cocotb.test()
+async def test_usb_low_speed_packets(dut):
+    host = LoaderHost(dut)
+    for pid, pid_byte, payload in (
+        ("ACK", 0xD2, b""),
+        ("NAK", 0x5A, b""),
+        ("STALL", 0x1E, b""),
+        ("DATA0", 0xC3, b""),
+        ("DATA0", 0xC3, b"\x35\x00\xA6"),
+        ("DATA1", 0x4B, b"\xFF" * 8),
+    ):
+        await host.reset()
+        dut.uio_in.value = 0b01  # A low-speed device's pull-up establishes J.
+        program, data = usb_ls_packet(pid, payload)
+        await host.start(program, data=data)
+        states, _ = await capture_usb_packet(dut)
+
+        se0 = states.index(0)
+        assert states[se0:] == [0] * 27 + [1] * 13, "Wrong EOP or bus release"
+        wire_bits = []
+        previous = 1
+        for index in range(160):
+            middle = (40 * index + 20) // 3  # Center recovered from SOP at 1.5 Mb/s.
+            if middle >= se0:
+                break
+            symbol = states[middle]
+            wire_bits.append(int(symbol == previous))
+            previous = symbol
+        assert abs(3 * se0 - 40 * len(wire_bits)) <= 2, "EOP began off the bit grid"
+        for tick in range(1, se0):
+            if states[tick] != states[tick - 1]:
+                boundary = (3 * tick + 20) // 40
+                assert abs(3 * tick - 40 * boundary) <= 2, "NRZI edge drifted off the bit grid"
+
+        decoded = []
+        ones = stuffed_zeros = 0
+        for bit in wire_bits:
+            if ones == 6:
+                assert bit == 0, "Missing stuffed zero"
+                stuffed_zeros += 1
+                ones = 0
+            else:
+                decoded.append(bit)
+                ones = ones + 1 if bit else 0
+        assert ones != 6 and len(decoded) % 8 == 0
+        packet = bytes(sum(bit << index for index, bit in enumerate(decoded[i:i + 8]))
+                       for i in range(0, len(decoded), 8))
+        assert packet[:2] == bytes((0x80, pid_byte))
+        assert ((packet[1] >> 4) ^ (packet[1] & 0xF)) == 0xF
+        if pid.startswith("DATA"):
+            assert packet[2:-2] == payload and len(packet) == 4 + len(payload)
+            # Independent MSB-register check on payload plus transmitted CRC.
+            remainder = 0xFFFF
+            for byte in packet[2:]:
+                for index in range(8):
+                    feedback = (remainder >> 15) ^ ((byte >> index) & 1)
+                    remainder = ((remainder << 1) & 0xFFFF) ^ (0x8005 if feedback else 0)
+            assert remainder == 0x800D, "Incorrect USB CRC-16 residue"
+        else:
+            assert len(packet) == 2
+        if payload == b"\xFF" * 8:
+            assert stuffed_zeros >= 10
+
+
+async def capture_usb_packet(dut, *, auxiliary_mask=0):
+    states = []
+    start_ns = None
+    for _ in range(2500):
+        await FallingEdge(dut.clk)
+        enables = int(dut.uio_oe.value) & ~auxiliary_mask
+        output = int(dut.uio_out.value) & ~auxiliary_mask
+        assert enables in (0, 0b11), "USB pins must enable and release together"
+        assert output in (0, 1, 2), "Unexpected SE1 or unrelated driven pin"
+        dut.uio_in.value = output if enables else 1  # Resolve pad feedback or idle J.
+        if enables:
+            if not states:
+                assert output == 2, "USB SYNC must start with K"
+                start_ns = get_sim_time(unit="ns") - 25  # Outputs changed on the preceding rising edge.
+            states.append(output)
+        elif states:
+            for _ in range(40):
+                await FallingEdge(dut.clk)
+                assert int(dut.uio_oe.value) & ~auxiliary_mask == 0, "USB outputs drove again after EOP"
+            return states, start_ns
+    raise AssertionError("USB packet did not start and finish in the expected window")
+
+
+def usb_host_waveform(packet, *, stuff=True):
+    """Make an independent host stimulus from complete packet bytes."""
+    bits = []
+    for value in packet:
+        for index in range(8):
+            bits.append((value >> index) & 1)
+            if stuff and bits[-6:] == [1] * 6:
+                bits.append(0)
+    levels = []
+    line = 1
+    for bit in bits:
+        if not bit:
+            line ^= 3
+        levels.append(line)
+    return bits, levels
+
+
+def usb_bit_boundary_ns(index, drift_ppm, jitter_ns):
+    return round(index * 2_000_000_000 / (3 * (1_000_000 + drift_ppm))) + (
+        jitter_ns[index % len(jitter_ns)] if index else 0
+    )
+
+
+async def receive_usb_waveform(dut, host, levels, *, phase_ns=0, drift_ppm=0, jitter_ns=(0,)):
+    await host.reset()
+    dut.uio_in.value = 1
+    await host.start(usb_ls_receiver())
+    await ClockCycles(dut.clk, 10, rising=False)
+    transitions = {}
+    previous_level = 1
+    for index, level in enumerate(levels):
+        if level != previous_level:
+            tick, offset = divmod(phase_ns + usb_bit_boundary_ns(index, drift_ppm, jitter_ns), 50)
+            transitions[tick] = (offset, level)
+            previous_level = level
+    line = 1
+    previous_strobe = False
+    captured, ticks = [], []
+    for tick in range(2600):
+        await FallingEdge(dut.clk)
+        enables = int(dut.uio_oe.value)
+        output = int(dut.uio_out.value)
+        assert enables & 3 == 0, "USB receive pins must stay released"
+        strobe = bool(output & (1 << RX_STROBE))
+        if strobe and not previous_strobe:
+            captured.append((output >> RX_BIT) & 1)
+            ticks.append(tick)
+        previous_strobe = strobe
+        if output & (1 << RX_DONE):
+            assert not strobe
+            return captured, ticks, bool(output & (1 << RX_ERROR))
+        offset, line = transitions.get(tick, (0, line))
+        if offset:
+            await Timer(offset, unit="ns")
+        dut.uio_in.value = line | (output & (1 << RX_PREVIOUS_J))
+    raise AssertionError("USB receiver did not complete")
+
+
+@cocotb.test()
+async def test_usb_low_speed_receive(dut):
+    host = LoaderHost(dut)
+    # Complete wire bytes include fixed CRC values, independent of the receive decoder.
+    for packet, expected, phase_ns in (
+        ("80d2", ReceivedPacket("ACK"), 0),
+        ("80c30000", ReceivedPacket("DATA0"), 17),
+        ("80c33500a61e4b", ReceivedPacket("DATA0", b"\x35\x00\xA6"), 31),
+        ("804bfffffffffffffffffe70", ReceivedPacket("DATA1", b"\xFF" * 8), 17),
+        ("802d05f9", ReceivedPacket("SETUP", address=5, endpoint=2), 31),
+    ):
+        bits, levels = usb_host_waveform(bytes.fromhex(packet))
+        captured, ticks, error = await receive_usb_waveform(
+            dut, host, levels + [0, 0, 1], phase_ns=phase_ns,
+            jitter_ns=(0, 25, -25, 15, -10) if phase_ns else (0,),
+        )
+        assert not error
+        assert captured == bits, "On-chip NRZI decode differs from wire bits"
+        assert all(10 <= b - a <= 17 for a, b in zip(ticks, ticks[1:]))
+        assert decode_usb_bits(captured) == expected
+
+
+@cocotb.test()
+async def test_usb_low_speed_clock_recovery(dut):
+    host = LoaderHost(dut)
+    payload = b"\xFF" * 8
+    bits, levels = usb_host_waveform(bytes.fromhex("804bfffffffffffffffffe70"))
+    nominal_packet_ns = usb_bit_boundary_ns(len(bits) - 1, 0, (0,))
+    for drift_ppm, jitter in (
+        (-15_000, (0, 20, -20, 10, -15)),
+        (15_000, (0, -20, 20, -10, 15)),
+        (0, (0, 45, -40, 50, -50, -10, 32)),
+    ):
+        for phase_ns in (0, 17, 34):
+            captured, ticks, error = await receive_usb_waveform(
+                dut, host, levels + [0, 0, 1], drift_ppm=drift_ppm,
+                phase_ns=phase_ns, jitter_ns=jitter,
+            )
+            assert not error, f"Line framing failed at {drift_ppm} ppm, phase {phase_ns} ns"
+            assert captured == bits
+            assert decode_usb_bits(captured) == ReceivedPacket("DATA1", payload)
+            # An open-loop nominal clock slips by more than a bit over this packet.
+            recovered_ns = (ticks[-1] - ticks[0]) * 50
+            if drift_ppm:
+                assert abs(recovered_ns - nominal_packet_ns) > 650
+                assert (recovered_ns < nominal_packet_ns) == (drift_ppm > 0)
+            for index, tick in enumerate(ticks):
+                boundary = phase_ns + usb_bit_boundary_ns(index, drift_ppm, jitter)
+                assert 200 <= tick * 50 - boundary <= 650, (index, tick * 50 - boundary)
+
+
+@cocotb.test()
+async def test_usb_low_speed_receive_errors(dut):
+    from pytest import raises
+
+    host = LoaderHost(dut)
+    for packet, stuff, expected_error in (
+        ("80c33500a61f4b", True, "CRC-16"),
+        ("802d05f1", True, "CRC-5"),
+        ("804bfffffffffffffffffe70", False, "stuffed zero"),
+        ("80c2", True, "PID complement"),
+    ):
+        bits, levels = usb_host_waveform(bytes.fromhex(packet), stuff=stuff)
+        captured, _, error = await receive_usb_waveform(dut, host, levels + [0, 0, 1])
+        assert not error and captured == bits
+        with raises(ValueError, match=expected_error):
+            decode_usb_bits(captured)
+
+    _, levels = usb_host_waveform(bytes.fromhex("80d2"))
+    for malformed in (levels + [0, 1], levels[:6] + [3], levels + [1]):
+        _, _, error = await receive_usb_waveform(dut, host, malformed)
+        assert error, "Expected a receive framing error or timeout"
+
+
+async def usb_setup_host(dut, host, address, request, token, data, *, drift_ppm=0,
+                         phase_ns=0, gap_bits=4):
+    await host.reset()
+    dut.uio_in.value = 1
+    program, reference = usb_ls_setup(address, request)
+    await host.start(program, data=reference)
+    await ClockCycles(dut.clk, 10, rising=False)
+
+    events = {}
+    jitter = (0, 10, -15, 20, -20) if drift_ppm else (0,)
+    start = 1000 + phase_ns
+    eop_j_ns = None
+    for packet in (token, data):
+        if packet is None:
+            continue
+        _, levels = usb_host_waveform(packet)
+        previous = None
+        for index, level in enumerate(levels + [0, 0, 1]):
+            if level != previous:
+                at = start + usb_bit_boundary_ns(index, drift_ppm, jitter)
+                tick, offset = divmod(at, 50)
+                events[tick] = (offset, level, True)
+                previous = level
+        eop_j_ns = start + usb_bit_boundary_ns(len(levels) + 2, drift_ppm, jitter)
+        tick, offset = divmod(start + usb_bit_boundary_ns(len(levels) + 3, drift_ppm, jitter), 50)
+        events[tick] = (offset, 1, False)
+        start = eop_j_ns + round(gap_bits * 2000 / 3)
+
+    line, host_driving, accepted, fault = 1, False, False, False
+    response, turns = [], None
+    for tick in range(4400):
+        await FallingEdge(dut.clk)
+        enables, levels = int(dut.uio_oe.value), int(dut.uio_out.value)
+        assert enables & 3 in (0, 3)
+        accepted |= bool(levels & (1 << SETUP_TOKEN_OK))
+        fault |= bool(levels & (1 << SETUP_ERROR))
+        if enables & 3:
+            assert not host_driving, "Device and host drove the USB bus together"
+            if not response:
+                turns = 50 * tick - 25 - eop_j_ns
+            response.append(levels & 3)
+        elif response:
+            break
+
+        offset, line, host_driving = events.get(tick, (0, line, host_driving))
+        if offset:
+            await Timer(offset, unit="ns")
+        bus = levels & 3 if enables & 3 else line
+        dut.uio_in.value = bus | (levels & ((1 << SETUP_PREVIOUS_J) | (1 << SETUP_TOKEN_OK)))
+    return response, turns, accepted, fault
+
+
+@cocotb.test()
+async def test_usb_low_speed_setup_ack(dut):
+    host = LoaderHost(dut)
+    for address, request, token, data, drift, phase in (
+        (0, "8006000100000800", "802d0010", "80c38006000100000800eb94", 0, 0),
+        (0, "8006000100000800", "802d0010", "80c38006000100000800eb94", -15_000, 17),
+        (5, "8008000000000100", "802d05d0", "80c380080000000001003fc4", 15_000, 34),
+    ):
+        response, turnaround_ns, accepted, fault = await usb_setup_host(
+            dut, host, address, bytes.fromhex(request), bytes.fromhex(token), bytes.fromhex(data),
+            drift_ppm=drift, phase_ns=phase,
+        )
+        assert accepted and not fault and response, (address, drift, accepted, fault)
+        # Measure from the host's SE0-to-J edge to the device's idle-to-K edge.
+        assert 2 * 2000 / 3 <= turnaround_ns <= 6.5 * 2000 / 3, turnaround_ns
+        assert response[0] == 2
+        end = response.index(0)
+        assert abs(3 * end - 40 * 16) <= 2
+        assert response[end:] == [0] * 27 + [1] * 13
+        previous, bits = 1, []
+        for index in range(16):
+            level = response[(40 * index + 20) // 3]
+            bits.append(int(level == previous))
+            previous = level
+        assert decode_usb_bits(bits) == ReceivedPacket("ACK")
+        dut._log.info("SETUP address %d, %d ppm: ACK turnaround %d ns", address, drift, turnaround_ns)
+
+
+@cocotb.test()
+async def test_usb_low_speed_setup_rejects_invalid(dut):
+    host = LoaderHost(dut)
+    request = bytes.fromhex("8006000100000800")
+    token = bytes.fromhex("802d0010")
+    data = bytes.fromhex("80c38006000100000800eb94")
+    cases = (
+        (bytes.fromhex("802d0018"), data, 4, False),  # Bad token CRC.
+        (bytes.fromhex("802d05d0"), data, 4, False),  # Correct CRC, wrong address.
+        (token, bytes.fromhex("80c38006000100000800eb95"), 4, True),  # Bad data CRC.
+        (token, bytes.fromhex("80c38006000200000800af94"), 4, True),  # Different valid request.
+        (token, bytes.fromhex("804b8006000100000800eb94"), 4, True),  # DATA1 instead of DATA0.
+        (data, None, 4, False),  # DATA0 without a SETUP token.
+        (token, data, 25, True),  # DATA0 arrived after the token's response timeout.
+    )
+    for wire_token, wire_data, gap, token_ok in cases:
+        response, _, accepted, fault = await usb_setup_host(
+            dut, host, 0, request, wire_token, wire_data, gap_bits=gap,
+        )
+        assert not response and fault and accepted == token_ok, (wire_token, wire_data, gap)
+
+
+async def send_descriptor_host_packet(dut, packet, *, drift_ppm=0):
+    _, symbols = usb_host_waveform(bytes.fromhex(packet))
+    events = {}
+    last = None
+    for index, symbol in enumerate(symbols + [0, 0, 1]):
+        if symbol != last:
+            tick, offset = divmod(usb_bit_boundary_ns(index, drift_ppm, (0,)), 50)
+            events[tick] = (offset, symbol, index == len(symbols) + 2)
+            last = symbol
+
+    eop_j = None
+    packet_ns = usb_bit_boundary_ns(len(symbols) + 3, drift_ppm, (0,))
+    for tick in range((packet_ns + 49) // 50):
+        await FallingEdge(dut.clk)
+        assert int(dut.uio_oe.value) & 3 == 0, "Device drove during the host packet"
+        if tick in events:
+            offset, symbol, is_eop_j = events[tick]
+            if offset:
+                await Timer(offset, unit="ns")
+            dut.uio_in.value = symbol
+            if is_eop_j:
+                eop_j = get_sim_time(unit="ns")
+    assert eop_j is not None
+    return eop_j
+
+
+async def check_descriptor_reply(dut, host_eop, expected):
+    auxiliary_mask = ((1 << DESCRIPTOR_COMPLETE) | (1 << DESCRIPTOR_ERROR)
+                      | (1 << DESCRIPTOR_SHIFT_ZERO))
+    states, start = await capture_usb_packet(dut, auxiliary_mask=auxiliary_mask)
+    turnaround = start - host_eop
+    assert 2 * 2000 / 3 <= turnaround <= 6.5 * 2000 / 3, turnaround
+    # Extract device bits with an ideal 1.5 Mbit/s host clock and check EOP.
+    end = states.index(0)
+    bits = []
+    previous = 1
+    for index in range(120):
+        middle = (40 * index + 20) // 3
+        if middle >= end:
+            break
+        symbol = states[middle]
+        bits.append(int(symbol == previous))
+        previous = symbol
+    assert states[end:] == [0] * 27 + [1] * 13
+    assert decode_usb_bits(bits) == expected
+    dut._log.info("GET_DESCRIPTOR response %s: turnaround %.0f ns", expected.pid, turnaround)
+
+
+async def descriptor_setup_and_data(dut, host, drift_ppm):
+    await host.reset()
+    dut.uio_in.value = 1
+    program, data = usb_ls_get_descriptor()
+    await host.start(program, data=data)
+    await ClockCycles(dut.clk, 20, rising=False)
+    await send_descriptor_host_packet(dut, "802d0010", drift_ppm=drift_ppm)
+    await ClockCycles(dut.clk, 40, rising=False)
+    eop = await send_descriptor_host_packet(dut, "80c380060003000004009754", drift_ppm=drift_ppm)
+    await check_descriptor_reply(dut, eop, ReceivedPacket("ACK"))
+
+    eop = await send_descriptor_host_packet(dut, "80690010", drift_ppm=drift_ppm)
+    await check_descriptor_reply(dut, eop, ReceivedPacket("DATA1", bytes.fromhex("04030904")))
+    await send_descriptor_host_packet(dut, "80d2", drift_ppm=drift_ppm)
+    await ClockCycles(dut.clk, 40, rising=False)
+    await send_descriptor_host_packet(dut, "80e10010", drift_ppm=drift_ppm)
+    await ClockCycles(dut.clk, 40, rising=False)
+
+
+@cocotb.test()
+async def test_usb_low_speed_get_descriptor(dut):
+    host = LoaderHost(dut)
+    for drift_ppm in (-2000, 0, 2000):
+        await descriptor_setup_and_data(dut, host, drift_ppm)
+        eop = await send_descriptor_host_packet(dut, "804b0000", drift_ppm=drift_ppm)
+        await check_descriptor_reply(dut, eop, ReceivedPacket("ACK"))
+        assert int(dut.uio_out.value) >> DESCRIPTOR_COMPLETE & 3 == 1
+
+
+@cocotb.test()
+async def test_usb_low_speed_get_descriptor_bad_status(dut):
+    host = LoaderHost(dut)
+    await descriptor_setup_and_data(dut, host, 0)
+    await send_descriptor_host_packet(dut, "804b0001")  # Corrupt the status packet CRC.
+    for _ in range(120):
+        await FallingEdge(dut.clk)
+        assert int(dut.uio_oe.value) & 3 == 0, "Bad status packet received a handshake"
+    assert int(dut.uio_out.value) & (1 << DESCRIPTOR_ERROR)
+    assert not int(dut.uio_out.value) & (1 << DESCRIPTOR_COMPLETE)
+
+
+async def device_descriptor_setup(dut, host, drift_ppm):
+    await host.reset()
+    dut.uio_in.value = 1
+    program, data = usb_ls_get_device_descriptor()
+    assert len(program) == 128 and len(data) == 31
+    await host.start(program, data=data)
+    await ClockCycles(dut.clk, 20, rising=False)
+    await send_descriptor_host_packet(dut, "802d0010", drift_ppm=drift_ppm)
+    await ClockCycles(dut.clk, 15, rising=False)
+    eop = await send_descriptor_host_packet(dut, "80c38006000100001200e0f4", drift_ppm=drift_ppm)
+    await check_descriptor_reply(dut, eop, ReceivedPacket("ACK"))
+
+
+@cocotb.test()
+async def test_usb_low_speed_device_descriptor(dut):
+    host = LoaderHost(dut)
+    for drift in (-2000, 0, 2000):
+        await device_descriptor_setup(dut, host, drift)
+        for pid, payload in (
+            ("DATA1", "1201000100000008"),
+            ("DATA0", "0601000100000008"),
+            ("DATA1", "0601"),
+        ):
+            eop = await send_descriptor_host_packet(dut, "80690010", drift_ppm=drift)
+            await check_descriptor_reply(dut, eop, ReceivedPacket(pid, bytes.fromhex(payload)))
+            await send_descriptor_host_packet(dut, "80d2", drift_ppm=drift)
+            await ClockCycles(dut.clk, 15, rising=False)
+            assert int(dut.uio_out.value) & (1 << DESCRIPTOR_COMPLETE) == 0
+        await send_descriptor_host_packet(dut, "80e10010", drift_ppm=drift)
+        await ClockCycles(dut.clk, 15, rising=False)
+        eop = await send_descriptor_host_packet(dut, "804b0000", drift_ppm=drift)
+        await check_descriptor_reply(dut, eop, ReceivedPacket("ACK"))
+        assert int(dut.uio_out.value) >> DESCRIPTOR_COMPLETE & 3 == 1
+
+
+@cocotb.test()
+async def test_usb_low_speed_device_descriptor_rejects_non_ack(dut):
+    host = LoaderHost(dut)
+    await device_descriptor_setup(dut, host, 0)
+    eop = await send_descriptor_host_packet(dut, "80690010")
+    await check_descriptor_reply(dut, eop, ReceivedPacket("DATA1", bytes.fromhex("1201000100000008")))
+    await send_descriptor_host_packet(dut, "805a")  # NAK must not advance the scripted toggle.
+    await ClockCycles(dut.clk, 20, rising=False)
+    await send_descriptor_host_packet(dut, "80690010")
+    for _ in range(120):
+        await FallingEdge(dut.clk)
+        assert int(dut.uio_oe.value) & 3 == 0
+    assert int(dut.uio_out.value) & (1 << DESCRIPTOR_ERROR)
+    assert int(dut.uio_out.value) & (1 << DESCRIPTOR_COMPLETE) == 0
+
 
 @cocotb.test()
 async def test_timed_instructions(dut):

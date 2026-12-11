@@ -22,7 +22,8 @@ Run the repository's cocotb suite with Icarus Verilog. The testbench uploads pro
 | TMP117 | ID `0x0117`, soft reset, and `Data_Ready` at 100 and 400 kHz. The fan scenario steps through 25, 80, and 25 °C. |
 | SPI | Up to ten bytes under one chip select in modes 0–3. The match output reports whether the entire reply matched. |
 | PS/2 | Keyboard-to-host scan-code frames with odd parity and checked setup and hold timing. |
+| Low-speed USB | Packet transmit and receive, clock recovery, and a fixed 18-byte device descriptor read in 8+8+2 bytes, followed by the status handshake. Verified in digital simulation. |
 
 For a board demonstration, generate a program, connect the analyzer or controller, and upload the frame with the MicroPython loader. The board procedure awaits physical bench verification.
 
-[Verification and reproduction commands](https://github.com/anonno-02/tt-protocol-emulator/tree/main/test) · [Demo-board wiring and upload steps](https://github.com/anonno-02/tt-protocol-emulator/blob/main/docs/bench.md)
+[Verification and reproduction commands](https://github.com/anonno-02/tt-protocol-emulator/tree/main/test) · [Demo-board wiring and upload steps](https://github.com/anonno-02/tt-protocol-emulator/blob/main/docs/bench.md) · [USB simulation guide](https://github.com/anonno-02/tt-protocol-emulator/blob/main/docs/usb.md)

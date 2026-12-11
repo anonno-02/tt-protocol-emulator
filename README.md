@@ -2,7 +2,7 @@
 
 **A programmable serial protocol engine for Tiny Tapeout.** Upload a program to configure what the same eight pins do. Vicarius runs at 20 MHz, with 128 instruction slots and a 32-byte writable data buffer.
 
-[Architecture and ISA](docs/isa.md) · [Demo and bench guide](docs/bench.md) · [Verification](test/README.md) · [Tiny Tapeout datasheet](docs/info.md)
+[Architecture and ISA](docs/isa.md) · [Demo and bench guide](docs/bench.md) · [USB simulation guide](docs/usb.md) · [Verification](test/README.md) · [Tiny Tapeout datasheet](docs/info.md)
 
 ## Demonstrated protocols
 
@@ -12,8 +12,9 @@
 | I²C | 100 and 400 kHz | Emulates TMP117 startup and a scripted 25 → 80 → 25 °C temperature cycle. |
 | SPI | Modes 0–3, 100 kHz | Exchanges up to 10 bytes under one chip select and reports whether the full reply matched. |
 | PS/2 | Keyboard-to-host | Sends up to 32 scan-code bytes with odd parity and checks for host inhibit before each frame. |
+| Low-speed USB | 1.5 Mbit/s | Sends and receives packets and completes a fixed 18-byte device descriptor read in 8+8+2 bytes. |
 
-The PS/2 transmitter was added after the Verilog source was frozen. Its cocotb test checks the [RTL source hashes](test/rtl-freeze.sha256) before uploading the program and decoding the pin waveform.
+All demos have been verified in digital simulation. The PS/2 and USB programs run on the frozen Verilog sources. The test suite checks the [RTL source hashes](test/rtl-freeze.sha256).
 
 ## Quick start
 
@@ -31,17 +32,19 @@ Generate a PS/2 A-key press and release program. The generator reports **92 of 1
 python test/ps2_program.py 0x1C 0xF0 0x1C > ps2.nibbles
 ```
 
-In Windows PowerShell, use `| Set-Content -Encoding ascii ps2.nibbles` in place of redirection. The [demo catalog](docs/bench.md#generate-an-upload-file) lists every generator and its slot count.
+In Windows PowerShell, use `| Set-Content -Encoding ascii ps2.nibbles` in place of redirection. Find the remaining generators and slot counts in the [board demo catalog](docs/bench.md#generate-an-upload-file) and the [USB demo catalog](docs/usb.md#generate-an-upload-file).
 
 ## Verification status
 
 | Check | Status |
 | --- | --- |
-| Local RTL and assembler tests | 23 cocotb tests and 3 assembler tests passed. |
-| GDS, Tiny Tapeout precheck, and gate-level simulation | Passed for the UART/TMP117 baseline at `77e1064`. The current frozen RTL awaits a matching workflow run. |
+| RTL and assembler tests | 33 RTL and 3 assembler tests passed locally. The recorded GitHub run passed 23 RTL and 3 assembler tests before the USB tests were added. |
+| GDS and Tiny Tapeout precheck | Passed for commit `123857d`. |
+| Gate-level simulation | All 23 tests in commit `123857d` passed on the generated netlist. |
+| Datasheet and layout viewer | Passed for commit `123857d`. |
 | Physical bench | Pending. The protocol results above come from digital simulation. |
 
-[Baseline workflow and artifacts](https://github.com/anonno-02/tt-protocol-emulator/actions/runs/48376101677) · [Current project workflows](.github/workflows) · [Verification details](test/README.md)
+GitHub results are from commit `123857d`. [Tests and waveforms](https://github.com/anonno-02/tt-protocol-emulator/actions/runs/48632300024) · [GDS and precheck](https://github.com/anonno-02/tt-protocol-emulator/actions/runs/48632300049) · [Datasheet PDF](https://github.com/anonno-02/tt-protocol-emulator/actions/runs/48632299895) · [Verification details](test/README.md)
 
 ## Repository map
 
