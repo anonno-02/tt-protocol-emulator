@@ -49,6 +49,11 @@ def main():
             # Follow the example's stripe geometry. The custom step connects
             # macro rails after the standard PDN step's connectivity check.
             "ERROR_ON_PDN_VIOLATIONS": False,
+            # Match Tiny Tapeout's CMOS5L SRAM reference. Magic flags rules
+            # inside the hard macro and treats its LEF Metal4 obstruction as
+            # an overlap. The shuttle precheck uses KLayout on the actual GDS.
+            "RUN_MAGIC_DRC": False,
+            "ERROR_ON_ILLEGAL_OVERLAPS": False,
             "PDN_VPITCH": 44.96,
             "PDN_VWIDTH": 2.1,
             "PDN_VSPACING": 3.52,
