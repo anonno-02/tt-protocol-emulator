@@ -91,6 +91,16 @@ jobs:
           tools-ref: a329b99ef7e38e8c7953c06e2a02fb94bf67dbdd
           librelane-version: 3.1.0rc1
 
+      - name: Save reports from failed full builds
+        if: failure() && inputs.flow == 'full'
+        uses: actions/upload-artifact@v4
+        with:
+          name: failed-gds-reports-${{ matrix.memory }}-${{ inputs.clock_mhz }}mhz
+          path: |
+            runs/wokwi/*-openroad-stapostpnr/
+            runs/wokwi/*-openroad-irdropreport/*.log
+            runs/wokwi/*-openroad-irdropreport/*.rpt
+
   precheck:
     if: inputs.flow != 'global-route' && !(github.event_name == 'push' && startsWith(github.ref, 'refs/heads/codex/hardening-'))
     needs: gds
