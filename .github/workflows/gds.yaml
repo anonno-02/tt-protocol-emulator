@@ -19,6 +19,11 @@ on:
         type: choice
         options: [flops, sram]
         default: flops
+      librelane_version:
+        description: Full-build toolchain for reproducing the SRAM reference
+        type: choice
+        options: ['3.1.0rc1', '3.1.0.dev4']
+        default: '3.1.0rc1'
 
 jobs:
   gds:
@@ -89,7 +94,7 @@ jobs:
         with:
           pdk: ihp-sg13cmos5l
           tools-ref: a329b99ef7e38e8c7953c06e2a02fb94bf67dbdd
-          librelane-version: 3.1.0rc1
+          librelane-version: ${{ inputs.librelane_version || '3.1.0rc1' }}
 
       - name: Save reports from failed full builds
         if: failure() && inputs.flow == 'full'
