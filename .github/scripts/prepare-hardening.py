@@ -54,8 +54,6 @@ def main():
             "PDN_VSPACING": 3.52,
             "PDN_VOFFSET": 6.15,
             "EXTEND_STRIPES_SRAM_ARRAY_EVERY_OTHER": True,
-            "PNR_CORNERS": ["nom_fast_1p32V_m40C", "nom_slow_1p08V_125C", "nom_typ_1p20V_25C"],
-            "RUN_POST_GRT_RESIZER_TIMING": True,
         })
     config_path.write_text(json.dumps(config, indent=2) + "\n")
     info = Path("info.yaml")
