@@ -35,6 +35,14 @@ Start with **256 × 24-bit instruction words and 64 bytes of packet data** on th
 
 **Exit gate.** Use the same Tiny Tapeout hardening flow to compare mapped cell area, congestion, and setup and hold slack. Check the instruction-store read, decode, and branch path early at 60 MHz. If it misses, identify the critical path before changing the fetch or memory implementation, then evaluate the 48 MHz fallback. Require routed timing closure, GDS, precheck, and gate-level regression at the selected rate before claiming it. Retain the 20 MHz regression as the compatibility check. If standard-cell memory dominates area or delay, measure a supported SRAM macro and account for its read latency before adopting it. [Tiny Tapeout guidance on memory and placement](https://tinytapeout.com/competitions/jane-street-tt-protocol-emulator/#how-much-fits)
 
+### Compare the instruction memory implementations
+
+The GDS workflow's `global-route` option stops at the timing analysis after global routing and publishes timing, congestion, and stage logs. Run it at 20 MHz with `flops` and `sram`. Compare mapped area, post-CTS hold buffer count, Metal3 overflow, and estimated setup and hold slack. Pushes to a `codex/hardening-*` branch start both diagnostics. Use `full` on the better candidate when it is ready for detailed routing and precheck.
+
+The SRAM variant uses one IHP 256 × 32 macro for the uploaded 24-bit instructions and keeps the 64-byte data buffer in standard cells. The memory reads the next PC on the edge that updates the PC, including taken branches. Stalled instructions reread their current address. The macro floorplan and power stripe settings are a starting point for this tile and need verification against the routed layout. [Tiny Tapeout CMOS5L SRAM example](https://github.com/TinyTapeout/ttihp-cmos5l-sram-example)
+
+For local 20 MHz simulation, run `python test/run_rtl.py --sram-model-dir PATH` with the foundry's `RM_IHPSG13_1P_256x32_c2_bm_bist.v` and `RM_IHPSG13_1P_core_behavioral_bm_bist.v` in that directory. Keep commit `e240fa5` available as the routed fallback while the 256-word candidate is evaluated.
+
 ## 2. Put timed bit transfers in reusable hardware
 
 Add one **programmable transfer datapath** alongside the existing control engine. The first version owns the selected pins for a bounded transfer and returns completion or a fault to the program. It reads or writes the existing data RAM directly. The control engine waits for completion, which keeps arbitration and pin ownership simple for the first implementation.
