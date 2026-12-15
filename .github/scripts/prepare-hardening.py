@@ -39,10 +39,7 @@ def main():
                     "*_fast_*": [f"{base}/lib/{MACRO}_fast_1p32V_m55C.lib"],
                     "*_slow_*": [f"{base}/lib/{MACRO}_slow_1p08V_125C.lib"],
                 },
-                "vh": [
-                    f"{base}/verilog/RM_IHPSG13_1P_core_behavioral_bm_bist.v",
-                    f"{base}/verilog/{MACRO}.v",
-                ],
+                "vh": ["dir::imem_sram.vh"],
             }},
             "PDN_CFG": "dir::pdn_cfg.tcl",
             "PDN_MACRO_CONNECTIONS": [
