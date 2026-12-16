@@ -26,15 +26,17 @@ module vicarius_loader (
 
     reg [3:0] state;
     reg req_meta, req_sync;
+    reg [3:0] sampled_data;
     reg [3:0] length_low;
     reg [2:0] nibble_index;
     reg [19:0] word_shift;
     reg [6:0] data_length;
 
-    // The host holds data stable until acknowledgment. Only req is synchronized.
+    // The host holds the nibble until acknowledgment. The request synchronizer
+    // gives the registered data a full cycle to settle before it is consumed.
     wire received = req_sync != ack;
-    wire [7:0] requested_length = {data, length_low};
-    assign write_data = {data, word_shift};
+    wire [7:0] requested_length = {sampled_data, length_low};
+    assign write_data = {sampled_data, word_shift};
     assign write_en = rst_n && received && state == LOAD_WORDS && nibble_index == 3'd5;
     assign preload_data = requested_length;
     assign preload_en = rst_n && received && state == LOAD_DATA && nibble_index[0];
@@ -43,6 +45,7 @@ module vicarius_loader (
         if (!rst_n) begin
             req_meta       <= 1'b0;
             req_sync       <= 1'b0;
+            sampled_data   <= 4'd0;
             ack            <= 1'b0;
             run            <= 1'b0;
             state          <= LENGTH_LOW;
@@ -57,13 +60,14 @@ module vicarius_loader (
         end else begin
             req_meta <= req;
             req_sync <= req_meta;
+            sampled_data <= data;
             run      <= 1'b0;
 
             if (received) begin
                 ack <= req_sync;
                 case (state)
                     LENGTH_LOW: begin
-                        length_low <= data;
+                        length_low <= sampled_data;
                         state      <= LENGTH_HIGH;
                     end
                     LENGTH_HIGH: begin
@@ -80,7 +84,7 @@ module vicarius_loader (
                         end
                     end
                     VERSION: begin
-                        if (data == 4'd1) begin
+                        if (sampled_data == 4'd1) begin
                             extended <= 1'b1;
                             state <= LENGTH_LOW;
                         end else begin
@@ -95,22 +99,22 @@ module vicarius_loader (
                             else
                                 write_addr <= write_addr + 8'd1;
                         end else begin
-                            word_shift   <= {data, word_shift[19:4]};
+                            word_shift   <= {sampled_data, word_shift[19:4]};
                             nibble_index <= nibble_index + 3'd1;
                         end
                     end
                     WAIT_RUN: begin
-                        if (data == 4'hA) begin
+                        if (sampled_data == 4'hA) begin
                             run   <= 1'b1;
                             state <= LOCKED;
-                        end else if (!extended && data == 4'hB && data_length == 0) begin
+                        end else if (!extended && sampled_data == 4'hB && data_length == 0) begin
                             state <= DATA_LENGTH_LOW;
                         end else if (extended) begin
                             state <= LOCKED;
                         end
                     end
                     DATA_LENGTH_LOW: begin
-                        length_low <= data;
+                        length_low <= sampled_data;
                         state      <= DATA_LENGTH_HIGH;
                     end
                     DATA_LENGTH_HIGH: begin
@@ -132,7 +136,7 @@ module vicarius_loader (
                             else
                                 preload_addr <= preload_addr + 6'd1;
                         end else begin
-                            length_low   <= data;
+                            length_low   <= sampled_data;
                             nibble_index <= 3'd1;
                         end
                     end
