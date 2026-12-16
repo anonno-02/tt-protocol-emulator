@@ -43,6 +43,7 @@ def main():
                 "vh": ["dir::imem_sram.vh"],
             }},
             "PDN_CFG": "dir::pdn_cfg.tcl",
+            "STA_EXTRA_CORNER_TCL_FILE": "dir::sram_input_slew.tcl",
             "PDN_MACRO_CONNECTIONS": [
                 r"engine\.imem VPWR VGND ^VDD(ARRAY)?!$ ^VSS!$",
             ],
