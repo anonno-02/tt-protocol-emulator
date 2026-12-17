@@ -2,7 +2,7 @@
 
 [Project overview](../README.md) · [Demo and bench guide](bench.md) · [Verification](../test/README.md)
 
-The USB programs run in simulation at 20 MHz. The image that serves both descriptors uses the expanded Vicarius RTL. The cocotb host models the low-speed USB bus as digital pad signals. Physical USB requires a suitable electrical interface and remains unverified.
+The software-driven USB programs run in simulation at 20 MHz. The framed buffered GET_DESCRIPTOR demo runs at 60 MHz. The cocotb host models the low-speed USB bus as digital pad signals. Physical USB requires a suitable electrical interface and remains unverified.
 
 ## Generate an upload file
 
@@ -12,8 +12,12 @@ Run from the repository root with Python 3.11 or later. Hex nibbles go to stdout
 python test/usb_ls_program.py DATA1 FFFFFFFFFFFFFFFF > usb_data.nibbles
 python test/usb_ls_rx_program.py > usb_receive.nibbles
 python test/usb_ls_setup_program.py 8006000100000800 --address 0 > usb_setup.nibbles
+python test/usb_ls_buffered_setup_program.py 0 8006000100000800 > usb_buffered_setup.nibbles
 python test/usb_ls_descriptor_program.py > usb_descriptor.nibbles
 python test/usb_ls_descriptor_program.py --device > usb_device_descriptor.nibbles
+python test/usb_ls_buffered_descriptor_program.py --address 0 --length 18 > usb_buffered_device_descriptor.nibbles
+python test/usb_ls_buffered_descriptor_program.py --set-address-first --address 5 > usb_buffered_address_and_descriptor.nibbles
+python test/usb_ls_buffered_descriptor_program.py --set-address-first --include-configuration --address 5 --length 18 > usb_buffered_address_and_both_descriptors.nibbles
 python test/usb_ls_descriptor_program.py --set-address 5 > usb_set_address.nibbles
 python test/usb_ls_combined_program.py > usb_address_and_descriptor.nibbles
 python test/usb_ls_combined_program.py --configuration > usb_both_descriptors.nibbles
@@ -36,7 +40,14 @@ python test/usb_ls_combined_program.py --get-endpoint-status > usb_get_endpoint_
 | Low-speed USB SET_ADDRESS status and address switch | 107 | 21 |
 | Low-speed USB SET_ADDRESS and 18-byte device descriptor in one upload | 128 | 0 |
 
-| Extended upload ends after | Instruction slots used | Buffer bytes used |
+| 60 MHz buffered upload | Instruction slots used | Buffer bytes used |
+| --- | ---: | ---: |
+| Configured SETUP transaction | 63 | 16 |
+| Full device descriptor read | 132 | 36 |
+| SET_ADDRESS and full device descriptor | 218 | 38 |
+| SET_ADDRESS and both full descriptors | 254 | 62 |
+
+| 20 MHz software-driven upload ends after | Instruction slots used | Buffer bytes used |
 | --- | ---: | ---: |
 | Both descriptor reads | 211 | 32 |
 | SET_CONFIGURATION | 242 | 32 |
@@ -107,6 +118,30 @@ Use `usb_device_descriptor.nibbles` for the device descriptor request with `wVal
 The host ACKs each data packet. It then sends OUT and zero-length DATA1 for status. Vicarius replies with ACK, releases the bus, and raises completion on `uio[4]`. Cocotb reconstructs all 18 bytes, verifies each toggle and packet CRC, and measures all five device response turnarounds at 2.41–2.72 µs across nominal and ±0.2% host rates. An unexpected handshake raises the error output instead of advancing the scripted transfer.
 
 Each descriptor upload handles one fixed control read. The device descriptor uses simulation fixture identifiers. Retries and general enumeration remain pending.
+
+### Framed buffered device descriptor at 60 MHz
+
+The buffered upload serves one endpoint-zero device descriptor request for the address and `wLength` chosen when generating the image. The 18-byte profile uses **132 of 256 instruction slots** and **36 of 64 buffer bytes**. The upload preloads 26 bytes for ACK and the three descriptor packets and reserves ten bytes for received packets. The RTL handles NRZI, bit stuffing, CRC, clock recovery, and packet framing. [Framed transfer instructions](isa.md#usb-packet-framing)
+
+| Stage | Host | Vicarius |
+| --- | --- | --- |
+| SETUP | SETUP token and eight-byte DATA0 request | Checks endpoint, address and request, then sends ACK |
+| Data | IN for each packet and ACK after receiving it | Sends DATA1, DATA0 and DATA1 with 8, 8 and 2 descriptor bytes |
+| Status | OUT followed by zero-length DATA1 | Sends the final ACK, releases the bus, and raises completion on `uio[6]` |
+
+The upload has `uio[0]` and `uio[1]` as D− and D+, `uio[4]` as ready, and `uio[7]` as error. It halts after one transfer or a detected packet error. At nominal and ±1.5% host rates, cocotb measured **1.82–2.13 µs** from the host's SE0-to-J transition to the device response across all three stages. The suite also checks an eight-byte request, a 64-byte request that ends with the 18-byte descriptor's short packet, and silence after an invalid host ACK or malformed status packet. [USB 2.0 specification, §§7.1.18 and 8.5.3](https://www.usb.org/document-library/usb-20-specification)
+
+### Framed SET_ADDRESS followed by GET_DESCRIPTOR
+
+The `--set-address-first` upload starts at address zero and serves the full device descriptor at the new address after SET_ADDRESS. With all 18 descriptor bytes, it uses **218 of 256 instruction slots** and **38 of 64 buffer bytes**, including 28 preload bytes and a ten-byte receive window.
+
+The upload ACKs the SET_ADDRESS request and returns zero-length DATA1 for the status IN at address zero. It raises `uio[5]` and switches to the new address only after receiving the host's valid status ACK, including its EOP. A malformed status ACK leaves the switch pending and lets the host retry the status IN at zero. The cocotb test checks this sequence at addresses 5, 42, and 113, confirms silence for early probes of the new address and a later probe of address zero, and completes the 8+8+2-byte descriptor read at the new address at a 60 MHz core clock.
+
+### Framed SET_ADDRESS and both descriptors
+
+Add `--include-configuration` to serve both the 18-byte device descriptor and the 18-byte configuration descriptor in one upload. The combined program uses **254 of 256 instruction slots** and **62 of 64 buffer bytes**. The buffer holds 52 preloaded bytes for replies and one shared ten-byte receive window.
+
+After SET_ADDRESS, the host can request the descriptors in either order at the new address. The upload dispatches on the descriptor type and uses the chosen `--length` for both requests. In the full-length profile, each descriptor is returned as 8+8+2 bytes over DATA1, DATA0, and DATA1. The completion signal on `uio[6]` is raised after both descriptor reads finish their status stages, including when the host repeats one read first. Cocotb verified the sequence at 60 MHz with nominal and ±1.5% host rates and measured **1.82–2.20 µs** response turnaround. [Frozen RTL checkpoint](../test/README.md#framed-buffered-rtl-freeze-at-60-mhz)
 
 ## SET_ADDRESS
 

@@ -136,6 +136,26 @@ def data_write():
     return 0x8D0001
 
 
+def _data_indexed(register, base, advance, write):
+    if type(register) is not int or not 0 <= register < 8:
+        raise ValueError("Indexed data access requires scratch register 0–7")
+    if type(base) is not int or not 0 <= base < MAX_DATA_BYTES:
+        raise ValueError("Indexed data access requires a base address 0–63")
+    if type(advance) is not bool:
+        raise ValueError("Index advance flag must be a boolean")
+    return 0x8D0010 | (base << 6) | (advance << 5) | (write << 3) | register
+
+
+def data_read_indexed(register, base=0, *, advance=False):
+    """Read buffer[base + scratch[register]] in an extended upload."""
+    return _data_indexed(register, base, advance, 0)
+
+
+def data_write_indexed(register, base=0, *, advance=False):
+    """Write buffer[base + scratch[register]] in an extended upload."""
+    return _data_indexed(register, base, advance, 1)
+
+
 def branch_data_end(target):
     if not isinstance(target, int) or not 0 <= target < MAX_PROGRAM_WORDS:
         raise ValueError("BRANCH_DATA_END requires a target address 0–255")

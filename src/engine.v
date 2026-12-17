@@ -83,17 +83,25 @@ module vicarius_engine (
     wire [2:0] pair_base = {instruction[17:16], 1'b0};
     wire data_seek = instruction[23:16] == 8'h8C && instruction[15:6] == 10'd0 && (extended || !instruction[5]);
     wire data_transfer = instruction[23:16] == 8'h8D && instruction[15:1] == 15'd0;
+    wire indexed_transfer = extended && instruction[23:16] == 8'h8D &&
+                            instruction[15:12] == 4'd0 && instruction[4];
+    wire [2:0] scratch_register = instruction[2:0];
+    wire [7:0] scratch_byte = scratch[scratch_register];
+    wire [8:0] indexed_address = {1'b0, scratch_byte} + {3'b0, instruction[11:6]};
+    wire [5:0] data_address = indexed_transfer ? indexed_address[5:0] : data_ptr[5:0];
     wire branch_data_end = instruction[23:16] == 8'h8E && instruction[15:8] == 8'd0 && (extended || !instruction[7]) &&
                            target_valid;
-    wire data_in_bounds = !data_ptr[6] && (extended || !data_ptr[5]);
+    wire data_in_bounds = indexed_transfer ? indexed_address < 9'd64 :
+                          !data_ptr[6] && (extended || !data_ptr[5]);
+    wire data_direction_write = indexed_transfer ? instruction[3] : instruction[0];
     wire data_write = running && clocks_left == 16'd0 && pc < program_length &&
-                      data_transfer && instruction[0] && data_in_bounds;
+                      (data_transfer || indexed_transfer) && data_direction_write && data_in_bounds;
     wire burst_store;
     wire [5:0] burst_read_addr, burst_write_addr;
     wire [7:0] burst_data;
     wire buffer_write_en = rst_n && (preload_en || data_write || burst_store);
     wire [5:0] buffer_write_addr = preload_en ? preload_addr :
-                                   burst_store ? burst_write_addr : data_ptr[5:0];
+                                   burst_store ? burst_write_addr : data_address;
     wire [7:0] buffer_write_byte = preload_en ? preload_data : burst_store ? burst_data : shift_byte;
     wire [7:0] buffer_read_byte = data_valid[burst_read_addr] ? data_memory[burst_read_addr] : 8'd0;
     wire jump = opcode == 4'hA && instruction[19:8] == 12'd0 && (extended || !instruction[7]) && target_valid;
@@ -153,20 +161,36 @@ module vicarius_engine (
     wire shift = shift_in || shift_out;
     wire burst_set_period = extended && instruction[23:12] == 12'h8F0;
     wire burst_set_pins = extended && instruction[23:12] == 12'h8F1;
-    wire burst_request = extended && instruction[23:8] == {12'h8F2, 4'd0};
+    wire usb_frame = instruction[23:12] >= 12'h8F5 && instruction[23:12] <= 12'h8F7;
+    wire burst_crc5 = instruction[23:12] == 12'h8F3 || instruction[23:12] == 12'h8F6;
+    wire burst_crc16 = instruction[23:12] == 12'h8F4 || instruction[23:12] == 12'h8F7;
+    wire burst_crc = burst_crc5 || burst_crc16;
+    wire burst_request = extended && (instruction[23:12] == 12'h8F2 || burst_crc || usb_frame);
     wire timed_tx = instruction[6];
     wire external_clock = instruction[7];
+    wire timed_rx = instruction[8];
+    wire nrzi = instruction[9];
+    wire usb_stuff = instruction[10];
+    wire rx_recover = instruction[11];
     reg [11:0] burst_period, burst_pins;
     reg burst_pins_set;
     wire [2:0] burst_clock_pin = burst_pins[11:9];
     wire [2:0] burst_tx_pin = burst_pins[8:6];
     wire [2:0] burst_rx_pin = burst_pins[5:3];
-    wire burst_active, burst_done;
+    wire burst_active, burst_done, burst_stuff_error, burst_crc_error, burst_frame_error;
     wire burst_start_check = running && clocks_left == 16'd0 && pc < program_length &&
                              burst_request && !burst_active;
     wire burst_valid = burst_pins_set &&
                        {1'b0, data_ptr} + {2'b0, instruction[5:0]} < 8'd64 &&
-                       (timed_tx ? !external_clock && burst_period >= 12'd2 :
+                       (!burst_crc || (usb_stuff && burst_pins[0] &&
+                           (burst_crc5 ? instruction[5:0] == 6'd3 : instruction[5:0] != 6'd0))) &&
+                       (!usb_stuff || nrzi) &&
+                       (!rx_recover || (timed_rx && nrzi && burst_period >= 12'd8)) &&
+                       (!usb_frame || (usb_stuff && burst_pins[0] && instruction[5:0] != 6'd0 &&
+                           (!timed_rx || (rx_recover && burst_clock_pin != burst_rx_pin)))) &&
+                       (!nrzi || timed_rx || (timed_tx && burst_clock_pin != burst_tx_pin)) &&
+                       (timed_tx || timed_rx ?
+                         !external_clock && timed_tx != timed_rx && burst_period >= 12'd2 :
                          ((external_clock || burst_period >= 12'd4) && burst_tx_pin != burst_rx_pin &&
                           burst_clock_pin != burst_tx_pin && burst_clock_pin != burst_rx_pin));
     wire burst_fault = burst_start_check && !burst_valid;
@@ -177,19 +201,24 @@ module vicarius_engine (
 
     vicarius_burst burst (
         .clk(clk), .clear(!rst_n || run), .start(burst_start_check && burst_valid),
-        .timed_tx(timed_tx), .external_clock(external_clock), .period(burst_period),
+        .timed_tx(timed_tx), .timed_rx(timed_rx),
+        .external_clock(external_clock), .nrzi(nrzi), .usb_stuff(usb_stuff), .period(burst_period),
+        .rx_recover(rx_recover), .usb_frame(usb_frame),
+        .crc_enabled(burst_crc), .crc5(burst_crc5),
         .clock_pin(burst_clock_pin), .tx_pin(burst_tx_pin), .rx_pin(burst_rx_pin),
         .idle_high(burst_pins[2]), .sample_trailing(burst_pins[1]), .lsb_first(burst_pins[0]),
-        .first_addr(data_ptr[5:0]), .length_minus_one(instruction[5:0]),
+        .first_addr(data_address), .length_minus_one(instruction[5:0]),
         .pad_in(pin_sync), .previous_pad_in(pin_previous),
         .data_in(buffer_read_byte), .active(burst_active),
-        .done(burst_done), .read_addr(burst_read_addr), .store_byte(burst_store),
+        .done(burst_done), .stuff_error(burst_stuff_error), .crc_error(burst_crc_error),
+        .frame_error(burst_frame_error),
+        .read_addr(burst_read_addr), .store_byte(burst_store),
         .write_addr(burst_write_addr), .data_out(burst_data), .pin_mask(burst_pin_mask),
         .pin_levels(burst_pin_levels), .pin_enables(burst_pin_enables)
     );
 
     wire advance = conditional_branch || scratch_access || start_timer || compare_elapsed ||
-                   load_byte || load_pair || data_seek || data_transfer || sample_in ||
+                   load_byte || load_pair || data_seek || data_transfer || indexed_transfer || sample_in ||
                    set_pins || timed_instruction || (wait_edge && edge_ready) || (shift && shift_done) ||
                    burst_set_period || burst_set_pins || burst_done || burst_fault;
     reg [8:0] next_pc;
@@ -292,9 +321,9 @@ module vicarius_engine (
                     return_valid <= 1'b0;
             end else if (scratch_access) begin
                 if (instruction[3])
-                    scratch[instruction[2:0]] <= shift_byte;
+                    scratch[scratch_register] <= shift_byte;
                 else
-                    shift_byte <= scratch[instruction[2:0]];
+                    shift_byte <= scratch_byte;
             end else if (start_timer) begin
                 elapsed_match <= 1'b0;
             end else if (compare_elapsed) begin
@@ -306,11 +335,15 @@ module vicarius_engine (
                 scratch[pair_base + 3'd1] <= instruction[7:0];
             end else if (data_seek) begin
                 data_ptr <= {1'b0, instruction[5:0]};
-            end else if (data_transfer) begin
-                if (!instruction[0])
+            end else if (data_transfer || indexed_transfer) begin
+                if (!data_direction_write)
                     shift_byte <= data_in_bounds ? buffer_read_byte : 8'd0;
-                if (data_in_bounds)
-                    data_ptr <= data_ptr + 7'd1;
+                if (data_in_bounds) begin
+                    if (data_transfer)
+                        data_ptr <= data_ptr + 7'd1;
+                    else if (instruction[5])
+                        scratch[scratch_register] <= scratch_byte + 8'd1;
+                end
             end else if (burst_set_period) begin
                 burst_period <= instruction[11:0];
             end else if (burst_set_pins) begin
@@ -318,7 +351,9 @@ module vicarius_engine (
                 burst_pins_set <= 1'b1;
             end else if (burst_request) begin
                 if (burst_done || burst_fault)
-                    shift_byte <= {7'd0, burst_fault};
+                    shift_byte <= {4'd0, burst_done && burst_frame_error,
+                                   burst_done && !burst_frame_error && !burst_stuff_error && burst_crc_error,
+                                   burst_done && !burst_frame_error && burst_stuff_error, burst_fault};
             end else if (sample_in) begin
                 shift_byte <= {shift_byte[6:0], selected_input};
             end else if (shift_in || shift_out) begin

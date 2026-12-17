@@ -25,7 +25,7 @@ gtkwave tb.fst tb.gtkw
 
 The [test workflow](../.github/workflows/test.yaml) publishes `tb.fst` and `results.xml` in its `test-results` artifact. You can open the waveform with GTKWave or Surfer.
 
-To capture just the 18-byte USB device descriptor transfer, run `COCOTB_TEST_FILTER='test_usb_low_speed_device_descriptor$' make -B` from `test/` in a POSIX shell. The test uploads the program and drives the host side of the transfer.
+To capture the 60 MHz buffered SET_ADDRESS and both-descriptor transfer, run `COCOTB_TEST_FILTER='test_hardware_usb_nrzi_framed_set_address_and_both_descriptors_60mhz$' make -B` from `test/` in a POSIX shell. The test uploads one program and drives the host side of the transfer.
 
 ## Coverage
 
@@ -34,12 +34,23 @@ The cocotb tests exercise the top level through the same loader and programmable
 | Area | Coverage |
 | --- | --- |
 | Loader and memory | Legacy and extended upload frames, rejected lengths, incomplete frames, branch and return across address 127, execution at address 255, 64-byte preload, and reset. |
+| Indexed buffer access | Walks linked packet-table rows, writes indexed results and a sequential log, checks optional increment, rejects address overflow without wrapping, and checks the last byte and written length. |
+| SWD IDCODE | At a 60 MHz core and 1 MHz SWCLK, checks the 32-bit IDCODE and even data parity, consecutive reads, one-clock turnarounds in both directions, and silence after a bad request parity bit. |
 | Pin instructions | Timed drive, open-drain release, atomic output updates, synchronized inputs, edge waits, and remapped shifts in both bit orders. |
 | UART | Fixed-byte transmit, receive and echo, input bit-period offsets, false starts, framing errors, and recovery. |
 | I²C TMP117 | Address matching, repeated START, device ID, soft reset, `Data_Ready`, and the fan cycle at 100 and 400 kHz. The test uses shortened conversion and scenario delays. |
 | SPI | All four modes, SCK timing, continuous chip select, ten-byte packets, early and late mismatches, and stored replies. |
 | Hardware burst | At a 60 MHz simulated core clock, exchanges three bytes at 2.5 MHz in SPI modes 0–3 and in both bit orders, including an RX mismatch at the buffer boundary. Sends a raw 1.5 Mbit/s timed serial stream, stops on reset, and rejects overflow, pin conflicts, and undersized periods. |
 | External-clock burst | At a 60 MHz simulated core clock, exchanges two bytes under an external clock in all four modes and both bit orders. Checks that the clock pin stays released, that a clock pause leaves the burst active, that RX reaches buffer byte 63, and that reset aborts the transfer. |
+| Timed receive burst | At a 60 MHz simulated core clock, checks the midpoint sample and subsequent sample spacing with 40- and 39-clock bit periods. Tests both bit orders and reads back two captured bytes at buffer addresses 62 and 63. |
+| Timed NRZI | At a 60 MHz simulated core clock, checks complementary J/K outputs and 40-clock symbols for low-speed USB SYNC and ACK. Independently drives that waveform into RX, checks both initial polarities, and reads back the decoded bytes across the buffer boundary at byte 63. |
+| USB bit stuffing | At 60 MHz, checks every 40-clock TX symbol and RX byte readback when runs of ones span bytes. Covers a trailing stuffed bit and verifies error status and buffer contents when an interior or final stuffed transition is missing. |
+| USB CRC5 and CRC16 | At 60 MHz, compares TX against known token and data packet waveforms and feeds those waveforms into RX. Includes a zero-length data packet, stuffing at the CRC boundary and after the final CRC bit, and distinct status for a corrupt CRC or missing stuff transition. |
+| Buffered USB clock recovery | At 60 MHz, checks an eight-byte DATA1 packet and CRC16 with ±15,000 ppm host-rate offset and jitter up to 40 ns in the same cases. The fixed-phase control rejects those waveforms. A separate recovery case waits 80 µs for the start and tolerates jitter up to 65 ns at the nominal bit rate. |
+| Framed buffered USB SETUP | At 60 MHz, checks a SETUP token, eight-byte DATA0 packet, and device ACK with two SE0 bit times, one J bit time, and bus release. Measures 2.07–2.12 µs from host EOP J to ACK SOP at nominal and ±1.5% host rates. Checks silence after bad SYNC, PID complement, CRC, or EOP. |
+| Framed buffered USB GET_DESCRIPTOR | At 60 MHz, verifies the full 18-byte device descriptor as 8+8+2 bytes over DATA1, DATA0, DATA1. Checks each host ACK, the zero-length DATA1 status stage, turnaround of 1.82–2.13 µs, and final bus release. It also verifies short requests and rejection of invalid handshakes and status packets. |
+| Framed buffered USB SET_ADDRESS and GET_DESCRIPTOR | At 60 MHz, verifies a malformed status ACK leaves address zero active, a valid ACK commits the switch, and the full device descriptor transfers in the same upload at addresses 5, 42, and 113. |
+| Framed buffered USB SET_ADDRESS and both descriptors | At 60 MHz, verifies both 18-byte reads at the assigned address, in both orders and with a repeated first read. Checks 8+8+2 payload bytes, DATA toggles, CRC, EOP, host ACKs, status stages, turnaround, and completion only after both descriptor types have been served. |
 | PS/2 | Seven scan-code bytes, odd parity, start and stop bits, clock and data timing, host inhibit, and return to idle. |
 | Low-speed USB | Tests check packet encoding, receive clock recovery, framing, and CRCs. The GET_DESCRIPTOR tests check the four-byte language descriptor and the full 18-byte device descriptor over DATA1, DATA0, DATA1. They also check host acknowledgments, zero-length status, pin-level turnaround, and silence after rejected packets. |
 | USB SET_ADDRESS | Checks zero-length DATA1 at address zero, rejection of early address probes and an invalid ACK, then silence at address zero and NAK at the assigned address after a valid ACK. |
@@ -54,7 +65,7 @@ The cocotb tests exercise the top level through the same loader and programmable
 | USB endpoint 0 GET_STATUS | Continues after interface GET_STATUS and requests status for endpoint address `0x00`. Checks DATA1 `00 00`, CRC, turnaround, and completion after the final OUT status handshake. |
 | Assembler | Forward and backward labels, named pins, invalid targets, instruction limits, and separate frame and usage output. |
 
-The [frozen source manifest](rtl-freeze.sha256) records the earlier RTL used to demonstrate PS/2 as a firmware-only addition. The capacity revision tests the same PS/2 program through the legacy frame format.
+The [framed buffered RTL manifest](rtl-framed-buffered-freeze.sha256) identifies the current 60 MHz SRAM freeze. The [earlier manifest](rtl-freeze.sha256) records the RTL used to demonstrate PS/2 as a firmware-only addition.
 
 ## Layout and gate-level checks
 
@@ -82,7 +93,7 @@ python -m cocotb_tools.check_results results.xml
 
 ## Recorded results
 
-The local suite passed all 49 RTL tests with each instruction-memory implementation and all 3 assembler tests. It covers the extended upload boundary and the USB sequence through endpoint 0 GET_STATUS at 20 MHz, plus targeted SPI, external-clock exchange, and raw timed output cases at 60 MHz.
+The local suite passed all 65 RTL tests with each instruction-memory implementation and all 3 assembler tests. It covers indexed buffer access, the extended upload boundary, and the USB sequence through endpoint 0 GET_STATUS at 20 MHz, plus SPI, external-clock exchange, timed TX and RX, framed buffered USB SET_ADDRESS and both descriptor reads, and SWD IDCODE at 60 MHz.
 
 Commit `4a01ca3` generated an IHP CMOS5L GDS for the 256-word SRAM design at 60 MHz. Post-route STA had +3.7366 ns worst setup slack, +0.1232 ns worst hold slack, and zero total negative slack across all three corners. The timing report recorded up to four maximum-slew violations per corner. OpenROAD confirmed both SRAM supply nets connected, LVS passed, and Tiny Tapeout precheck passed. The netlist passed all 36 gate-level tests in that commit with 20 MHz stimulus. [Build and timing reports](https://github.com/anonno-02/tt-protocol-emulator/actions/runs/49535991884) · [Precheck](https://github.com/anonno-02/tt-protocol-emulator/actions/runs/49535991884/job/152524201329) · [Gate-level tests](https://github.com/anonno-02/tt-protocol-emulator/actions/runs/49535991884/job/152524201425)
 
@@ -116,6 +127,30 @@ Commit `2d98401` added per-pin slew reporting to the candidate's unchanged RTL a
 Slew values are the largest reported rise or fall transitions. All four SRAM inputs passed in every corner. The smallest margin was 15.6 ps on `A_DIN[20]` in the slow corner.
 
 All 36 gate-level tests passed on this netlist at 20 MHz stimulus. The external-clock burst is a later RTL change. [Gate-level job](https://github.com/anonno-02/tt-protocol-emulator/actions/runs/49768728288/job/153332073028)
+
+### Framed buffered RTL at 60 MHz
+
+The SRAM build of `04dff773` generated the IHP CMOS5L GDS with LibreLane `3.1.0.dev4` and passed Tiny Tapeout precheck with CMOS5L KLayout DRC. Setup and hold total negative slack were zero in all three corners. The typical and slow corners exceeded the SRAM input slew limits. [GDS run](https://github.com/anonno-02/tt-protocol-emulator/actions/runs/50085405694) · [Post-route reports](https://github.com/anonno-02/tt-protocol-emulator/actions/runs/50085405694/artifacts/17134011855) · [Precheck](https://github.com/anonno-02/tt-protocol-emulator/actions/runs/50085405694/job/154433421133)
+
+| Post-route corner | Worst setup (ns) | Worst hold (ns) | A_DIN[20] slew (ns) | A_DIN[21] slew (ns) | A_DIN[22] slew (ns) | A_DIN[23] slew (ns) | SRAM slew limit (ns) | Max-slew violations |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Fast | +8.0929 | +0.1130 | 0.3370 | 0.3378 | 0.3095 | 0.2749 | 0.3800 | 0 |
+| Typical | +5.2481 | +0.2956 | 0.5174 | 0.5186 | 0.4759 | 0.4243 | 0.4760 | 2 |
+| Slow | +0.2528 | +0.6240 | 0.7981 | 0.7999 | 0.7352 | 0.6576 | 0.5952 | 5 |
+
+The typical violations are on `A_DIN[20:21]`. The slow violations cover all four listed data inputs and `A_WEN`, which reached 0.6468 ns. Each corner also reports 74 maximum-fanout violations on clock buffers and one maximum-capacitance violation on `A_DOUT[10]`.
+
+### Framed buffered RTL freeze at 60 MHz
+
+The framed buffered RTL is frozen at commit `9b23dc76`. The [SHA-256 manifest](rtl-framed-buffered-freeze.sha256) records the exact HDL blobs built on GitHub. The SRAM hardening flow inserts five `sg13cmos5l_buf_8` cells near the target macro pins after global routing. The final DEF confirms one dedicated buffer drives each pin. Setup and hold total negative slack were zero, all three corners had zero maximum-slew violations, and Tiny Tapeout precheck passed with CMOS5L KLayout DRC. [Source snapshot](https://github.com/anonno-02/tt-protocol-emulator/commit/9b23dc76a766402b2fec9d4a6ecaaf70ae0acacf) · [GDS run](https://github.com/anonno-02/tt-protocol-emulator/actions/runs/50093231071) · [Post-route reports](https://github.com/anonno-02/tt-protocol-emulator/actions/runs/50093231071/artifacts/17137105468) · [Precheck](https://github.com/anonno-02/tt-protocol-emulator/actions/runs/50093231071/job/154454742660)
+
+| Post-route corner | Worst setup (ns) | Worst hold (ns) | A_DIN[20] slew (ns) | A_DIN[21] slew (ns) | A_DIN[22] slew (ns) | A_DIN[23] slew (ns) | A_WEN slew (ns) | Max-slew violations |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Fast | +8.1274 | +0.1121 | 0.0292 | 0.0315 | 0.0296 | 0.0297 | 0.0295 | 0 |
+| Typical | +5.3022 | +0.2956 | 0.0450 | 0.0485 | 0.0452 | 0.0456 | 0.0451 | 0 |
+| Slow | +0.4200 | +0.6239 | 0.0717 | 0.0779 | 0.0723 | 0.0729 | 0.0712 | 0 |
+
+The freeze uses the setup, hold, slew, and Tiny Tapeout precheck results. The STA reports also record 74 maximum-fanout violations and one maximum-capacitance violation per corner, with the same counts as the previous run.
 
 ### Earlier baseline
 

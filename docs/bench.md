@@ -2,7 +2,7 @@
 
 [Project overview](../README.md) · [Instruction reference](isa.md) · [Verification](../test/README.md) · [USB simulation guide](usb.md)
 
-The demos below have been verified in digital simulation. Physical board and Arduino bench checks are pending.
+The demos below have been verified in digital simulation. Physical board and Arduino bench checks are pending. The included MicroPython loader sets the project clock to 20 MHz. The 60 MHz SWD, hardware-burst SPI, and buffered USB results use a separate simulation clock.
 
 ## Generate an upload file
 
@@ -18,6 +18,7 @@ python test/tmp117_program.py --scenario examples/fan_cycle.toml > fan.nibbles
 python test/spi_program.py 0x96 0x35 > spi.nibbles
 python test/spi_program.py 0x96,0xA7 0x35,0xC2 --mode 3 > spi_packet.nibbles
 python test/spi_program.py 0x96,0x00,0xA7 0x35,0xFF,0xC2 --mode 3 --core-mhz 60 --hardware-burst > spi_burst.nibbles
+python test/swd_program.py > swd_idcode.nibbles
 python test/ps2_program.py 0x1C 0xF0 0x1C > ps2.nibbles
 ```
 
@@ -41,7 +42,7 @@ py -3 test/tmp117_program.py --scenario examples/fan_cycle.toml | Set-Content -E
 | PS/2 keyboard transmitter | 92 | 36 |
 | [Buffered transmit example](isa.md#assemble-a-program) | 6 | 122 |
 
-For low-speed USB generators and their instruction budgets, see the [USB simulation guide](usb.md#generate-an-upload-file).
+The SWD IDCODE responder uses **20 of 256 instruction slots** and **37 buffer bytes** in an extended upload. [Low-speed USB generators and instruction budgets](usb.md#generate-an-upload-file)
 
 ## Wire the demo
 
@@ -52,6 +53,7 @@ Use a USB-connected Tiny Tapeout ETR demo board with Vicarius (`tt_um_top_ggly_f
 | UART | Adapter RX or logic analyzer to `uio[0]`. For echo, adapter TX to `uio[1]`. Optional framing-error monitor on `uio[2]`. |
 | TMP117 | Controller SDA to `uio[0]` and SCL to `uio[1]`, with pull-ups to 3.3 V. Use a level shifter with a 5 V controller. |
 | SPI | MOSI, MISO, SCK, and active-low CS on `uio[0]` through `uio[3]`, respectively. Pull CS up to 3.3 V. Optional match monitor on `uio[4]`. |
+| SWD IDCODE | Host SWCLK on `uio[0]` and bidirectional SWDIO on `uio[1]`. |
 | PS/2 | DATA on `uio[0]` and CLOCK on `uio[1]`. Pull both lines up and use a voltage-compatible receiver or level shifter. |
 
 ## Load and run
@@ -101,6 +103,12 @@ The software SPI program sends bytes MSB-first at 100 kHz within each byte. It a
 | 1 | Low | Falling |
 | 2 | High | Falling |
 | 3 | High | Rising |
+
+### SWD IDCODE
+
+The upload replies to a DP address-zero read with ACK OK, the 32-bit IDCODE LSB first, and even data parity. The default fixture ID is `0x2BA01477`. Use `--idcode` to select a different fixture. The program checks the full request byte, including request parity. An invalid request leaves SWDIO released and halts the program.
+
+Cocotb exercises raw SWD read transactions after upload with a 60 MHz core and a 1 MHz host clock. It checks the one-clock turnaround in each direction, consecutive reads, and response parity for IDs with both even and odd numbers of set bits. The fixture starts in SWD mode and serves only IDCODE reads. [Arm Debug Interface Architecture Specification, SWD](https://documentation-service.arm.com/static/622222b2e6f58973271ebc21#page=114)
 
 ### PS/2
 

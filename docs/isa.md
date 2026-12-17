@@ -11,12 +11,12 @@ flowchart LR
     host["Host"] --> loader["Nibble loader"]
   loader --> program["256 × 24-bit program store"]
   loader --> data["64-byte data buffer"]
-    program --> engine["20 MHz instruction engine"]
+    program --> engine["Instruction engine"]
     engine <--> data
     engine <--> pads["8 bidirectional pins"]
 ```
 
-The engine includes an 8-bit shift register, eight scratch bytes, a single return address, and an elapsed-time counter. Inputs pass through two synchronizer registers before the engine reads their level or detects edges. Open-drain instructions either pull a pin low or release it to an external pull-up. The project clock period is 50 ns at the documented 20 MHz operating point.
+The engine includes an 8-bit shift register, eight scratch bytes, a single return address, and an elapsed-time counter. Inputs pass through two synchronizer registers before the engine reads their level or detects edges. Open-drain instructions either pull a pin low or release it to an external pull-up. Legacy programs use a 20 MHz core clock (50 ns). The framed buffered USB programs use 60 MHz (16.667 ns). Program timing is expressed in core clocks. [Frozen RTL checkpoint](../test/README.md#framed-buffered-rtl-freeze-at-60-mhz)
 
 ## Upload frame
 
@@ -31,7 +31,7 @@ Hold `LOAD_REQ` low during reset. To send a nibble, set `ui_in[3:0]`, toggle `ui
 
 Multi-nibble fields are sent least significant nibble first. The loader acknowledges each received nibble. Reset releases the eight pins and enables another upload. [Board loader](../examples/demoboard_loader.py)
 
-An extended frame starts with the nibbles `0 0 1`, followed by two nibbles for the instruction count minus one, two for the data byte count, the instruction words, the data bytes, and the RUN nibble `A`. The limits are 256 instruction words and 64 data bytes. A zero data count omits the data bytes. The generator automatically uses this format for larger uploads. Use `extended=True` when a smaller upload needs the expanded data address space.
+An extended frame starts with the nibbles `0 0 1`, followed by two nibbles for the instruction count minus one, two for the data byte count, the instruction words, the data bytes, and the RUN nibble `A`. The limits are 256 instruction words and 64 data bytes. A zero data count omits the data bytes. The generator automatically uses this format for larger uploads. Use `extended=True` when a smaller upload needs extended instructions or the expanded data address space.
 
 ## Instruction set
 
@@ -69,9 +69,12 @@ Extended `DATA_SEEK` uses bits 5–0. The buffer pointer saturates at 64 in exte
 | LOAD_PAIR | Opcode `8`, bits 19–18 set to `10`, register pair in bits 17–16, high and low bytes in bits 15–0. | Load adjacent scratch registers `2*pair` and `2*pair+1`. |
 | DATA_SEEK | Bits 23–16 are `0x8C`, bits 15–5 are zero, and bits 4–0 select a buffer address. | Set the data pointer to address 0–31. |
 | DATA_READ / DATA_WRITE | `0x8D0000` reads and `0x8D0001` writes. | Move a byte between the selected buffer address and the shift register, then advance the data pointer. |
-| BURST_PERIOD | `0x8F0ppp`. | Set the serial period in core clocks. Clocked exchange uses this as a half-period. Timed TX uses it as one bit period. |
-| BURST_PINS | `0x8F1ppp`. Bits 11:9 select clock, 8:6 TX, 5:3 RX, 2 idle high, 1 sample on the trailing edge, and 0 LSB first. | Map the serial pins and choose the sample edge and bit order. Timed TX uses the TX pin and bit order. |
-| BURST_TRANSFER | `0x8F2000` plus bit 7 for an external clock, bit 6 for timed TX, and bits 5:0 for byte count minus one. Clear both mode bits for a generated clock. | Transfer 1–64 bytes starting at the data pointer and wait for completion. Either clocked mode writes received bytes back over transmitted bytes. Setting both mode bits reports a fault. |
+| DATA_READ_INDEXED / DATA_WRITE_INDEXED | Bits 23–16 are `0x8D`, bits 15–12 are zero, bits 11–6 select the base, bit 5 enables index advance, bit 4 is set, bit 3 selects write, and bits 2–0 select the scratch register. | Access the buffer at base plus the unsigned scratch byte. Extended frames only. |
+| BURST_PERIOD | `0x8F0ppp`. | Set the serial period in core clocks. A generated clock uses this as a half-period. Timed TX and RX use it as one bit period. |
+| BURST_PINS | `0x8F1ppp`. Bits 11:9 select clock, 8:6 TX, 5:3 RX, 2 idle high, 1 sample on the trailing edge, and 0 LSB first. | Map pins and choose the sample edge and bit order. Timed transfers use their data pin and bit order. |
+| BURST_TRANSFER | `0x8F2000` plus bit 11 for RX clock recovery, bit 10 for USB bit stuffing, bit 9 for NRZI, bit 8 for timed RX, bit 7 for an external clock, bit 6 for timed TX, and bits 5:0 for byte count minus one. Clear all mode bits for a generated clock. | Transfer 1–64 payload bytes starting at the data pointer and wait for completion. Clocked modes and timed RX write captured bytes into the buffer. NRZI is available for timed TX and RX. USB bit stuffing and RX clock recovery require NRZI. |
+| USB CRC5 and CRC16 transfers | `0x8F3000` for CRC5 or `0x8F4000` for CRC16, with the same low 12 bits as `BURST_TRANSFER`. | Generate and append the CRC on timed TX or check and discard it on timed RX. Both require LSB-first order, NRZI, and USB bit stuffing. |
+| Framed USB transfers | `0x8F5000` without CRC, `0x8F6000` with CRC5, or `0x8F7000` with CRC16, with the same low 12 bits as `BURST_TRANSFER`. | TX appends EOP after all data, CRC and stuffing. RX uses both data pins and checks SYNC, PID complement and EOP. |
 | SCRATCH | Opcode `C`, bits 19–4 zero, store flag in bit 3, scratch register in bits 2–0. | Move a byte between the shift register and one of eight scratch registers. Set bit 3 to store. |
 
 ### Branches and timing
@@ -127,6 +130,12 @@ Each DATA_READ or DATA_WRITE advances the pointer by one up to the frame's buffe
 extends the end of the written data if necessary. Unwritten addresses read as
 zero, including gaps before the end. Reset empties the buffer.
 
+### Register-indexed data
+
+Use `data_read_indexed(register, base=0, advance=False)` or `data_write_indexed(register, base=0, advance=False)` from `uart_program.py`. The base and index are added without wrapping. The selected scratch byte can point to a row shared by tables at different bases. With `advance=True`, an in-range access increments that scratch byte after the transfer. The ordinary data pointer keeps its position, so a program can gather indexed values into a sequential buffer.
+
+The valid address range is 0–63. Reads of unwritten bytes and out-of-range reads return zero. Out-of-range writes leave the buffer intact, and an out-of-range access leaves the index unchanged. A successful write updates the buffer's written length just like DATA_WRITE.
+
 ### Buffered transfers
 
 Use an extended upload frame for the burst instructions. The program configures the pins, seeks to the first buffer byte, and starts the transfer. Generated-clock exchanges use a half-period of 4–4095 core clocks. Timed TX uses one push-pull output and a period of 2–4095 core clocks. Either clocked mode requires three distinct pins. All modes use the existing writable data buffer. Uninitialized bytes transmit as zero.
@@ -135,7 +144,38 @@ For an external clock, use `configure_burst(None, clock=6, tx=2, rx=4)` and `bur
 
 The burst controls its selected pins until completion, then restores the program's previous pin state. For SPI, the program drives SCK to its selected idle level before starting and controls chip select separately. Clocked exchange samples the synchronized input and stores each received byte in place. Timed TX leaves the buffer intact. The software data pointer stays at the starting address.
 
-On success, the shift register receives `0`. A transfer with missing pin configuration, invalid timing or pin assignments, or a range beyond the buffer receives `1` and leaves the pins and buffer alone. Reset stops the burst and releases the pins. Use the burst instructions only on the revised RTL.
+For fixed-phase timed RX, use `configure_burst(period, rx=3)` and `burst_transfer(length, timed_rx=True)`. The receiver releases the selected pin and captures raw bits at a fixed cadence. With a period of 2–4095 core clocks, it samples the synchronized input after half the first bit period, rounded up, and then once per full period. The pad value at each sample is two core clocks older because of input synchronization. The program establishes the starting phase, for example by waiting for an edge before the burst. It can then read back the captured bytes at the original buffer address.
+
+### NRZI
+
+Set `nrzi=True` on a timed transfer. The `idle_high` setting seeds the initial line level at the start of each burst. TX toggles the line for a zero bit and holds it for a one. RX compares consecutive samples and stores a zero for a transition or a one for an unchanged level. The state carries across byte boundaries. [USB 2.0 specification, §7.1.8](https://www.usb.org/document-library/usb-20-specification)
+
+For low-speed USB at a 60 MHz core clock, use a 40-clock period, `lsb_first=True`, and `idle_high=True` with D− as the primary line. In timed NRZI TX, `tx` drives D− and `clock` drives its complement on D+. Select distinct pins. In timed NRZI RX, set `rx` to D− and leave D+ released. RX decodes the sampled logical line level.
+
+### RX clock recovery
+
+Set `rx_recover=True` with `timed_rx=True` and `nrzi=True`. The receive period must be 8–4095 core clocks. Arm the burst while the line is idle. It waits for the first synchronized non-idle level and samples half a nominal bit period later. Subsequent transitions in the middle half of the interval between samples re-center the next sample half a period after the transition. During runs without a transition, sampling continues at the programmed nominal period.
+
+Clock recovery can be combined with USB bit stuffing, either CRC width, and framed RX. It waits indefinitely for a start if the line stays idle. The program supplies the transfer length. [USB 2.0 specification, §7.1.15](https://www.usb.org/document-library/usb-20-specification)
+
+### USB bit stuffing
+
+Set `usb_stuff=True` with `nrzi=True` on a timed transfer. TX inserts a zero symbol after every six consecutive ones. RX requires a transition at that symbol and discards it before assembling bytes. The run starts at zero on each burst and carries across bytes. Include SYNC and the remaining packet bytes in one burst so the final one in SYNC counts toward the first run. The requested length counts buffer bytes. Each stuffed symbol adds one full bit period, including a required stuff bit after the final payload bit. [USB 2.0 specification, §7.1.9](https://www.usb.org/document-library/usb-20-specification)
+
+### USB CRC
+
+Pass `usb_crc=5` or `usb_crc=16` along with `nrzi=True` and `usb_stuff=True`. The first two buffer bytes are SYNC and PID. They pass through the burst and are excluded from the checksum. The checksum covers the following unstuffed bits. TX appends the CRC before stuffing and NRZI encoding. RX checks it after decoding and unstuffing. [USB 2.0 specification, §8.3.5](https://www.usb.org/document-library/usb-20-specification)
+
+- **CRC5** uses exactly four buffer bytes. After SYNC and PID, use eight token bits in the third byte and the remaining three token bits in bits 2:0 of the fourth byte. TX ignores the upper five bits and RX clears them. The generated or checked CRC5 occupies those five bit times on the wire.
+- **CRC16** uses 2–64 buffer bytes, including SYNC and PID. Length 2 sends or receives a zero-length data packet. The two CRC bytes are handled on the wire and consume zero buffer bytes.
+
+### USB packet framing
+
+Set `usb_frame=True` with `nrzi=True`, `usb_stuff=True`, and LSB-first pin configuration. Include SYNC `0x80` and the PID as the first two buffer bytes. Framed TX ends with two bit periods of SE0 (both lines low) and one bit period of J before restoring the software pin state. Leave the software pins released so that the end of TX returns the bus to high impedance. [USB 2.0 specification, §7.1.13](https://www.usb.org/document-library/usb-20-specification)
+
+For framed RX, also set `rx_recover=True` and configure `rx` as D− and `clock` as D+. Both pins are released during reception. RX starts on a differential K, checks SYNC and the PID complement, and rejects SE0 or SE1 at a data sample. After the requested bytes, CRC and any trailing stuff bit, it checks two SE0 samples followed by a J sample. The upload chooses the expected packet length and validates the PID type, address, and endpoint. Successful RX completes during the final J symbol. The upload schedules any reply from that point. [USB 2.0 specification, §7.1.18](https://www.usb.org/document-library/usb-20-specification)
+
+Burst status values are `0` for success, `1` for invalid configuration, `2` for a stuffing error, `4` for a CRC mismatch, and `8` for a framing error. A detected framing error takes precedence over a CRC mismatch. Completed bytes remain in the buffer on receive errors. Treat received bytes as unverified until status `0`. For transfers without CRC, RX commits a final byte followed by a required trailing stuff symbol only after validating that symbol. Reset stops the burst and releases the pins.
 
 This five-word upload sends 16 raw bits at 1.5 Mbit/s on `uio[6]` with a 60 MHz core clock. The output returns high after the final bit.
 

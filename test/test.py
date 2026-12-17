@@ -16,9 +16,18 @@ from spi_program import (
     CS_N, HALF_BIT_CLOCKS, MATCH, MAX_PACKET_BYTES, MISO, MOSI, RECORD_BYTES, SCK, SPI_HZ,
     spi_burst_packet, spi_exchange, spi_packet,
 )
+from swd_program import SWCLK, SWDIO, swd_idcode
 from tmp117_program import read_scenario, tmp117_startup
+from usb_ls_buffered_descriptor_program import (
+    ADDRESS_ACTIVE as BUFFERED_ADDRESS_ACTIVE, COMPLETE as BUFFERED_DESCRIPTOR_COMPLETE,
+    usb_ls_buffered_get_device_descriptor,
+)
+from usb_ls_buffered_setup_program import (
+    ERROR as BUFFERED_SETUP_ERROR, FRAME_ERROR as BUFFERED_SETUP_FRAME_ERROR,
+    READY as BUFFERED_SETUP_READY, TOKEN_OK as BUFFERED_SETUP_TOKEN_OK, usb_ls_buffered_setup,
+)
 from usb_ls_combined_program import SHIFT_ONE as COMBINED_SHIFT_ONE, usb_ls_address_and_descriptor
-from usb_ls_program import usb_ls_packet
+from usb_ls_program import _crc16, usb_ls_packet
 from usb_ls_descriptor_program import (
     COMPLETE as DESCRIPTOR_COMPLETE, ERROR as DESCRIPTOR_ERROR,
     SHIFT_ZERO as DESCRIPTOR_SHIFT_ZERO, usb_ls_get_descriptor, usb_ls_get_device_descriptor,
@@ -30,11 +39,12 @@ from usb_ls_rx_program import (
 )
 from usb_ls_setup_program import (
     ERROR as SETUP_ERROR, PREVIOUS_J as SETUP_PREVIOUS_J, TOKEN_OK as SETUP_TOKEN_OK,
-    usb_ls_setup,
+    _line_symbols, endpoint_zero_token, usb_ls_setup,
 )
 from uart_program import (
     HALT, UART_BIT_CLOCKS, UART_FRAMING_ERROR, UART_RX, UART_TX,
-    branch_data_end, branch_eq, branch_pin, data_read, data_seek, data_write,
+    branch_data_end, branch_eq, branch_pin, data_read, data_read_indexed, data_seek,
+    data_write, data_write_indexed,
     call, drive, jump, load_byte, open_drain, sample_in, set_pins, shift_in, shift_out,
     uart_echo, uart_tx, upload_nibbles, wait_edge,
 )
@@ -1867,6 +1877,624 @@ async def test_hardware_timed_serial_burst_60mhz(dut):
 
 
 @cocotb.test()
+async def test_hardware_timed_receive_60mhz(dut):
+    host = LoaderHost(dut, clock_ps=16_666)
+    rx, ready, done = 3, 6, 7
+    reply = b"\x96\x2D"
+    for period, lsb_first in ((40, False), (39, True)):
+        program = Assembler()
+        program.emit(data_seek(62), *configure_burst(period, rx=rx, lsb_first=lsb_first),
+                     drive(1, 1, ready), burst_transfer(len(reply), timed_rx=True))
+        program.target(branch_eq, "readback", 0)
+        program.emit(HALT)
+        program.label("readback")
+        for index, byte in enumerate(reply):
+            program.emit(data_read())
+            program.target(branch_eq, f"received_{index}", byte)
+            program.emit(HALT)
+            program.label(f"received_{index}")
+        program.emit(drive(1, 1, done), HALT)
+
+        await host.reset()
+        await host.start(program.assemble(), extended=True)
+        for _ in range(12):
+            await FallingEdge(dut.clk)
+            if int(dut.uio_oe.value) & (1 << ready):
+                break
+        else:
+            raise AssertionError("Timed RX program did not arm")
+
+        order = range(8) if lsb_first else range(7, -1, -1)
+        bits = [(byte >> bit) & 1 for byte in reply for bit in order]
+        # The burst arms one clock after READY and samples at ceil(period/2).
+        # At that edge the engine sees the pad value from two core edges earlier.
+        first_pad_tick = 1 + (period + 1) // 2 - 2
+        last_sample = first_pad_tick + (len(bits) - 1) * period + 2
+        for tick in range(1, last_sample + 1):
+            index, offset = divmod(tick - first_pad_tick, period)
+            bit = bits[min(max(index, 0), len(bits) - 1)]
+            # Present the inverse on the edges on either side of the expected sample.
+            dut.uio_in.value = (bit if offset == 0 and index >= 0 else 1 - bit) << rx
+            await FallingEdge(dut.clk)
+            assert int(dut.uio_oe.value) == 1 << ready
+
+        await ClockCycles(dut.clk, 20, rising=False)
+        assert int(dut.uio_out.value) == (1 << ready) | (1 << done), "Timed RX byte mismatch"
+        assert int(dut.uio_oe.value) == (1 << ready) | (1 << done)
+
+
+@cocotb.test()
+async def test_hardware_usb_nrzi_tx_60mhz(dut):
+    host = LoaderHost(dut, clock_ps=16_666)
+    dm, dp = 0, 1
+    mask = (1 << dm) | (1 << dp)
+    period = 40
+    data = b"\x80\xD2"  # Low-speed SYNC followed by the ACK PID.
+    for idle_high in (True, False):
+        idle = 1 << (dm if idle_high else dp)
+        await host.reset()
+        program = [
+            set_pins(mask, enables=mask, levels=idle),
+            *configure_burst(period, clock=dp, tx=dm, idle_high=idle_high, lsb_first=True),
+            burst_transfer(len(data), timed_tx=True, nrzi=True), HALT,
+        ]
+        await host.start(program, data=data, extended=True)
+        for _ in range(20):
+            await FallingEdge(dut.clk)
+            if int(dut.uio_oe.value) == mask and int(dut.uio_out.value) == (mask ^ idle):
+                break
+        else:
+            raise AssertionError("The first NRZI zero did not launch")
+
+        level = idle_high
+        for byte in data:
+            for bit in range(8):
+                if ((byte >> bit) & 1) == 0:
+                    level = not level
+                expected = 1 << (dm if level else dp)
+                symbol_start = int(get_sim_time(unit="ps"))
+                for _ in range(period):
+                    assert int(dut.uio_oe.value) == mask
+                    assert int(dut.uio_out.value) == expected, "Wrong NRZI level or bit timing"
+                    await FallingEdge(dut.clk)
+                assert abs(int(get_sim_time(unit="ps")) - symbol_start - 666_667) < 40
+        assert int(dut.uio_out.value) == idle
+
+
+@cocotb.test()
+async def test_hardware_usb_nrzi_rx_60mhz(dut):
+    host = LoaderHost(dut, clock_ps=16_666)
+    dm, dp, ready, done = 0, 1, 6, 7
+    period = 40
+    # Host-authored low-speed SYNC and ACK on the wire, with D- high at J.
+    symbols = "KJKJKJKK" "JJKJJKKK"
+    for idle_high in (True, False):
+        program = Assembler()
+        program.emit(data_seek(62), *configure_burst(period, rx=dm, idle_high=idle_high, lsb_first=True),
+                     drive(1, 1, ready), burst_transfer(2, timed_rx=True, nrzi=True))
+        program.target(branch_eq, "readback", 0)
+        program.emit(HALT)
+        program.label("readback")
+        for index, expected in enumerate((0x80, 0xD2)):
+            program.emit(data_read())
+            program.target(branch_eq, f"received_{index}", expected)
+            program.emit(HALT)
+            program.label(f"received_{index}")
+        program.emit(drive(1, 1, done), HALT)
+
+        await host.reset()
+        dut.uio_in.value = 1 << (dm if idle_high else dp)
+        await host.start(program.assemble(), extended=True)
+        for _ in range(12):
+            await FallingEdge(dut.clk)
+            if int(dut.uio_oe.value) & (1 << ready):
+                break
+        else:
+            raise AssertionError("NRZI RX program did not arm")
+
+        for symbol in symbols:
+            dut.uio_in.value = 1 << (dm if (symbol == "J") == idle_high else dp)
+            # The final byte can be committed during the final symbol.
+            for _ in range(period):
+                assert not int(dut.uio_oe.value) & ((1 << dm) | (1 << dp))
+                await FallingEdge(dut.clk)
+        await ClockCycles(dut.clk, 16, rising=False)
+        assert int(dut.uio_out.value) == (1 << ready) | (1 << done), "Wrong NRZI bytes"
+
+
+@cocotb.test()
+async def test_hardware_usb_nrzi_stuffed_tx_60mhz(dut):
+    host = LoaderHost(dut, clock_ps=16_666)
+    dm, dp = 0, 1
+    mask = (1 << dm) | (1 << dp)
+    period = 40
+    data = bytes.fromhex("80 FF E0 07 FC")
+    # Includes a run from SYNC into the next byte, a second cross-byte run,
+    # and a mandatory stuffed zero after the last payload bit.
+    symbols = "KJKJKJKK" "KKKKKJJJJ" "KJKJKKKK" "KKKJKJKJK" "JKKKKKKKJ"
+    await host.reset()
+    await host.start([
+        *configure_burst(period, clock=dp, tx=dm, idle_high=True, lsb_first=True),
+        burst_transfer(len(data), timed_tx=True, nrzi=True, usb_stuff=True), HALT,
+    ], data=data, extended=True)
+    for _ in range(20):
+        await FallingEdge(dut.clk)
+        if int(dut.uio_oe.value) == mask:
+            break
+    else:
+        raise AssertionError("Stuffed TX did not start")
+
+    for index, symbol in enumerate(symbols):
+        expected = 1 << (dm if symbol == "J" else dp)
+        for _ in range(period):
+            assert int(dut.uio_oe.value) == mask, f"TX stopped during symbol {index}"
+            assert int(dut.uio_out.value) == expected, f"Wrong J/K level at symbol {index}"
+            await FallingEdge(dut.clk)
+    assert int(dut.uio_oe.value) == 0, "TX ran beyond the trailing stuff bit"
+
+
+@cocotb.test()
+async def test_hardware_usb_nrzi_unstuffed_rx_60mhz(dut):
+    host = LoaderHost(dut, clock_ps=16_666)
+    dm, dp, ready, done = 0, 1, 6, 7
+    period = 40
+    data = bytes.fromhex("80 FF E0 07 FC")
+    symbols = "KJKJKJKK" "KKKKKJJJJ" "KJKJKKKK" "KKKJKJKJK" "JKKKKKKKJ"
+    base = 64 - len(data)
+    sentinel = 0xA5
+    for bad_symbol, expected_bytes in (
+        (None, data),
+        (13, data[:1] + bytes([sentinel]) * 4),   # Missing transition within a byte.
+        (42, data[:-1] + bytes([sentinel])),       # Missing transition after the final bit.
+    ):
+        program = Assembler()
+        program.emit(data_seek(base), *configure_burst(period, rx=dm, idle_high=True, lsb_first=True),
+                     drive(1, 1, ready), burst_transfer(len(data), timed_rx=True, nrzi=True, usb_stuff=True))
+        program.target(branch_eq, "readback", 0 if bad_symbol is None else 2)
+        program.emit(HALT)
+        program.label("readback")
+        for index, expected in enumerate(expected_bytes):
+            program.emit(data_read())
+            program.target(branch_eq, f"received_{index}", expected)
+            program.emit(HALT)
+            program.label(f"received_{index}")
+        program.emit(drive(1, 1, done), HALT)
+
+        await host.reset()
+        dut.uio_in.value = 1 << dm
+        await host.start(program.assemble(), data=bytes([sentinel]) * 64, extended=True)
+        for _ in range(12):
+            await FallingEdge(dut.clk)
+            if int(dut.uio_oe.value) & (1 << ready):
+                break
+        else:
+            raise AssertionError("Stuffed RX did not arm")
+
+        wire = symbols if bad_symbol is None else symbols[:bad_symbol] + symbols[bad_symbol - 1]
+        for symbol in wire:
+            dut.uio_in.value = 1 << (dm if symbol == "J" else dp)
+            for _ in range(period):
+                assert not int(dut.uio_oe.value) & ((1 << dm) | (1 << dp))
+                await FallingEdge(dut.clk)
+        await ClockCycles(dut.clk, 32, rising=False)
+        assert int(dut.uio_out.value) == (1 << ready) | (1 << done), f"Wrong RX result for {bad_symbol=}"
+
+
+# CRC5 uses the USB spec's worked token 0x715, with reversed checksum bits in wire order.
+# The second token needs stuffing before its CRC. The CRC16 data vector needs it after its CRC.
+USB_CRC_VECTORS = (
+    (5, bytes.fromhex("80 69 15 07"), bytes.fromhex("80 69 15 EF")),
+    (5, bytes.fromhex("80 E1 E0 07"), bytes.fromhex("80 E1 E0 AF")),
+    (16, bytes.fromhex("80 C3 FF 00 12 34 56 78 FF 25"),
+         bytes.fromhex("80 C3 FF 00 12 34 56 78 FF 25 53 FC")),
+    (16, bytes.fromhex("80 4B"), bytes.fromhex("80 4B 00 00")),
+)
+
+
+@cocotb.test()
+async def test_hardware_usb_nrzi_crc_tx_60mhz(dut):
+    host = LoaderHost(dut, clock_ps=16_666)
+    period = 40
+    for framed in (False, True):
+        for width, buffer_data, wire_packet in USB_CRC_VECTORS:
+            await host.reset()
+            base = 64 - len(buffer_data)
+            # Deliberately set the unused upper bits in the final token buffer byte.
+            preload = buffer_data[:-1] + bytes([buffer_data[-1] | 0xF8]) if width == 5 else buffer_data
+            await host.start([
+                data_seek(base), *configure_burst(period, clock=1, tx=0, idle_high=True, lsb_first=True),
+                burst_transfer(len(buffer_data), timed_tx=True, nrzi=True, usb_stuff=True,
+                               usb_crc=width, usb_frame=framed), HALT,
+            ], data=bytes(base) + preload, extended=True)
+            for _ in range(20):
+                await FallingEdge(dut.clk)
+                if int(dut.uio_oe.value) == 3:
+                    break
+            else:
+                raise AssertionError(f"CRC{width} TX did not start")
+
+            symbols = _line_symbols(wire_packet)
+            if framed:
+                symbols.extend((0, 0, 1))
+            for index, level in enumerate(symbols):
+                for _ in range(period):
+                    assert int(dut.uio_oe.value) == 3, f"CRC{width} TX ended at symbol {index}"
+                    assert int(dut.uio_out.value) == level, f"CRC{width} line mismatch at symbol {index}"
+                    await FallingEdge(dut.clk)
+            assert int(dut.uio_oe.value) == 0, f"CRC{width} TX sent extra symbols"
+
+
+@cocotb.test()
+async def test_hardware_usb_nrzi_crc_rx_60mhz(dut):
+    host = LoaderHost(dut, clock_ps=16_666)
+    period, ready, done = 40, 6, 7
+    for width, buffer_data, wire_packet in USB_CRC_VECTORS:
+        base = 64 - len(buffer_data)
+        good_symbols = _line_symbols(wire_packet)
+        # Flip a checksum bit in the unstuffed packet, then regenerate legal USB symbols.
+        bad_crc = wire_packet[:-1] + bytes([wire_packet[-1] ^ 0x80])
+        cases = [(0, good_symbols), (4, _line_symbols(bad_crc))]
+        if wire_packet[-1] == 0xFC:
+            cases.append((2, good_symbols[:-1] + [good_symbols[-2]]))
+        for status, symbols in cases:
+            program = Assembler()
+            program.emit(data_seek(base), *configure_burst(period, rx=0, idle_high=True, lsb_first=True),
+                         drive(1, 1, ready), burst_transfer(
+                             len(buffer_data), timed_rx=True, nrzi=True, usb_stuff=True, usb_crc=width))
+            program.target(branch_eq, "readback", status)
+            program.emit(HALT)
+            program.label("readback")
+            for index, expected in enumerate(buffer_data):
+                program.emit(data_read())
+                program.target(branch_eq, f"received_{index}", expected)
+                program.emit(HALT)
+                program.label(f"received_{index}")
+            program.emit(drive(1, 1, done), HALT)
+
+            await host.reset()
+            dut.uio_in.value = 1
+            await host.start(program.assemble(), data=bytes([0xA5]) * 64, extended=True)
+            for _ in range(12):
+                await FallingEdge(dut.clk)
+                if int(dut.uio_oe.value) & (1 << ready):
+                    break
+            else:
+                raise AssertionError(f"CRC{width} RX did not arm")
+
+            for level in symbols:
+                dut.uio_in.value = level
+                for _ in range(period):
+                    assert int(dut.uio_oe.value) & 3 == 0
+                    await FallingEdge(dut.clk)
+            await ClockCycles(dut.clk, 40, rising=False)
+            assert int(dut.uio_out.value) == (1 << ready) | (1 << done), (
+                f"CRC{width} RX status or buffer data failed for expected status {status}")
+
+
+@cocotb.test()
+async def test_hardware_usb_nrzi_clock_recovery_60mhz(dut):
+    host = LoaderHost(dut, clock_ps=16_666)
+    period, ready, done, error = 40, 5, 6, 7
+    data = bytes.fromhex("80 4B FF FF FF FF FF FF FF FF")
+    _, levels = usb_host_waveform(data + bytes.fromhex("FE 70"))
+    base = 64 - len(data)
+    fast_jitter = (0, -40, 30, 20, -35, 40, -20)
+    slow_jitter = (0, 40, -30, -20, 35, -40, 20)
+    for recover, drift, jitter, phase_ns, idle_ns, expect_ok in (
+        (False, 0, (0,), 3, 0, True),
+        (False, 15_000, fast_jitter, 3, 0, False),
+        (False, -15_000, slow_jitter, 11, 0, False),
+        (True, 15_000, fast_jitter, 3, 0, True),
+        (True, -15_000, slow_jitter, 11, 0, True),
+        (True, 0, (0, 60, -65, 55, -55, 33, -35), 11, 80_000, True),
+    ):
+        if drift:
+            nominal_end = usb_bit_boundary_ns(len(levels), 0, (0,))
+            assert abs(usb_bit_boundary_ns(len(levels), drift, (0,)) - nominal_end) > 667
+        program = Assembler()
+        program.emit(data_seek(base), *configure_burst(period, rx=0, idle_high=True, lsb_first=True),
+                     drive(1, 1, ready), burst_transfer(
+                         len(data), timed_rx=True, nrzi=True, usb_stuff=True, usb_crc=16, rx_recover=recover))
+        program.target(branch_eq, "readback", 0)
+        program.target(jump, "reject")
+        program.label("readback")
+        for index, expected in enumerate(data):
+            program.emit(data_read())
+            program.target(branch_eq, f"received_{index}", expected)
+            program.target(jump, "reject")
+            program.label(f"received_{index}")
+        program.emit(drive(1, 1, done), HALT)
+        program.label("reject")
+        program.emit(drive(1, 1, error), HALT)
+
+        await host.reset()
+        dut.uio_in.value = 1
+        await host.start(program.assemble(), extended=True)
+        for _ in range(12):
+            await FallingEdge(dut.clk)
+            if int(dut.uio_oe.value) == 1 << ready:
+                break
+        else:
+            raise AssertionError("Buffered USB receiver did not arm")
+        await Timer(idle_ns + phase_ns, unit="ns")
+        assert int(dut.uio_out.value) == 1 << ready, "RX completed before start of packet"
+
+        boundary = 0
+        for index, level in enumerate(levels):
+            dut.uio_in.value = level
+            assert int(dut.uio_oe.value) & 3 == 0, "RX drove the USB lines"
+            next_boundary = usb_bit_boundary_ns(index + 1, drift, jitter)
+            await Timer(next_boundary - boundary, unit="ns")
+            boundary = next_boundary
+        await ClockCycles(dut.clk, 128, rising=False)
+        expected = (1 << ready) | (1 << (done if expect_ok else error))
+        assert int(dut.uio_out.value) == expected, f"USB RX outcome for {recover=}, {drift=}, {phase_ns=}"
+
+
+async def send_buffered_usb_symbols(dut, levels, drift_ppm, *, inactive_until_eop=0):
+    jitter = (0, 20, -25, 10, -15) if drift_ppm else (0,)
+    start_ps = int(get_sim_time(unit="ps"))
+    boundary_ns = 0
+    for index, level in enumerate(levels):
+        assert int(dut.uio_oe.value) & 3 == 0, "Device drove during the host packet"
+        assert int(dut.uio_out.value) & inactive_until_eop == 0, "Address changed before status ACK EOP J"
+        dut.uio_in.value = level
+        next_boundary = usb_bit_boundary_ns(index + 1, drift_ppm, jitter)
+        await Timer(next_boundary - boundary_ns, unit="ns")
+        boundary_ns = next_boundary
+    assert int(dut.uio_oe.value) & 3 == 0, "Device drove before the host released the bus"
+    dut.uio_in.value = 1  # Idle pull-up after the host releases its drivers.
+    eop_j_ps = start_ps + 1000 * usb_bit_boundary_ns(len(levels) - 1, drift_ppm, jitter)
+    return eop_j_ps, int(get_sim_time(unit="ps"))
+
+
+@cocotb.test()
+async def test_hardware_usb_nrzi_framed_setup_ack_60mhz(dut):
+    clock_ps, bit_clocks = 16_666, 40
+    host = LoaderHost(dut, clock_ps=clock_ps)
+    program, preload = usb_ls_buffered_setup(5, bytes.fromhex("8008000000000100"))
+    token = _line_symbols(bytes.fromhex("802d05d0"))
+    data = _line_symbols(bytes.fromhex("80c380080000000001003fc4"))
+    bad_sync = _line_symbols(bytes.fromhex("002d05d0"))
+    bad_pid = _line_symbols(bytes.fromhex("803d05d0"))
+    bad_crc = _line_symbols(bytes.fromhex("80c380080000000001003f44"))
+    ack = _line_symbols(bytes.fromhex("80d2")) + [0, 0, 1]
+    eop = [0, 0, 1]
+
+    for name, drift, token_wire, data_wire, error in (
+        ("nominal", 0, token + eop, data + eop, None),
+        ("fast", 15_000, token + eop, data + eop, None),
+        ("slow", -15_000, token + eop, data + eop, None),
+        ("bad SYNC", 0, bad_sync + eop, None, BUFFERED_SETUP_FRAME_ERROR),
+        ("bad PID complement", 0, bad_pid + eop, None, BUFFERED_SETUP_FRAME_ERROR),
+        ("short token EOP", 0, token + [0, 1, 1], None, BUFFERED_SETUP_FRAME_ERROR),
+        ("premature SE0", 0, token + eop, data[:30] + eop, BUFFERED_SETUP_FRAME_ERROR),
+        ("missing data EOP", 0, token + eop, data + [1, 1, 1], BUFFERED_SETUP_FRAME_ERROR),
+        ("wrong EOP return", 0, token + eop, data + [0, 0, 2], BUFFERED_SETUP_FRAME_ERROR),
+        ("long data EOP", 0, token + eop, data + [0, 0, 0, 1], BUFFERED_SETUP_FRAME_ERROR),
+        ("bad data CRC", 0, token + eop, bad_crc + eop, BUFFERED_SETUP_ERROR),
+    ):
+        await host.reset()
+        dut.uio_in.value = 1
+        await host.start(program, data=preload, extended=True)
+        for _ in range(16):
+            await FallingEdge(dut.clk)
+            if int(dut.uio_oe.value) & (1 << BUFFERED_SETUP_READY):
+                break
+        else:
+            raise AssertionError("Framed SETUP program did not arm")
+
+        response = []
+
+        async def sample_device():
+            while True:
+                await FallingEdge(dut.clk)
+                enables = int(dut.uio_oe.value) & 3
+                levels = int(dut.uio_out.value) & 3
+                if enables:
+                    response.append((int(get_sim_time(unit="ps")) - clock_ps // 2, enables, levels))
+
+        sampler = cocotb.start_soon(sample_device())
+        try:
+            await Timer(503, unit="ns")
+            await send_buffered_usb_symbols(dut, token_wire, drift)
+            await Timer(2100, unit="ns")
+            assert not response, f"{name}: device drove before DATA0"
+            if data_wire is not None:
+                assert int(dut.uio_out.value) & (1 << BUFFERED_SETUP_TOKEN_OK), name
+                eop_j, host_release = await send_buffered_usb_symbols(dut, data_wire, drift)
+            await ClockCycles(dut.clk, 1100, rising=False)
+        finally:
+            sampler.cancel()
+
+        flags = int(dut.uio_out.value)
+        if error is not None:
+            assert not response, f"{name}: invalid transaction elicited an ACK"
+            assert flags & (1 << BUFFERED_SETUP_ERROR), name
+            assert bool(flags & (1 << BUFFERED_SETUP_FRAME_ERROR)) == (error == BUFFERED_SETUP_FRAME_ERROR), name
+            continue
+
+        assert not flags & (1 << BUFFERED_SETUP_ERROR), name
+        assert response, f"{name}: no ACK"
+        start_ps = response[0][0]
+        turnaround_ps = start_ps - eop_j
+        assert start_ps >= host_release, f"{name}: host and device drove together"
+        assert 2 * 2_000_000 / 3 <= turnaround_ps <= 6.5 * 2_000_000 / 3, (name, turnaround_ps)
+        assert [levels for _, _, levels in response] == [level for level in ack for _ in range(bit_clocks)], name
+        assert all(enables == 3 and at == start_ps + index * clock_ps
+                   for index, (at, enables, _) in enumerate(response)), name
+        assert int(dut.uio_oe.value) & 3 == 0, f"{name}: ACK driver did not release after J"
+        dut._log.info("Buffered SETUP (%s): ACK turnaround %.1f ns", name, turnaround_ps / 1000)
+
+
+async def check_buffered_descriptor_reply(dut, timing, expected):
+    clock_ps, bit_clocks = 16_666, 40
+    complete = 1 << BUFFERED_DESCRIPTOR_COMPLETE
+    for _ in range(260):
+        await FallingEdge(dut.clk)
+        if int(dut.uio_oe.value) & 3:
+            break
+    else:
+        raise AssertionError(f"No device {expected.pid} response")
+    start_ps = int(get_sim_time(unit="ps")) - clock_ps // 2
+    host_eop_j, host_release = timing
+    turnaround_ps = start_ps - host_eop_j
+    assert start_ps >= host_release
+    assert 2 * 2_000_000 / 3 <= turnaround_ps <= 6.5 * 2_000_000 / 3, (expected.pid, turnaround_ps)
+
+    samples = []
+    for _ in range(120 * bit_clocks):
+        enables = int(dut.uio_oe.value) & 3
+        if enables == 0:
+            break
+        assert enables == 3
+        assert int(dut.uio_out.value) & complete == 0, "Transfer completed before status ACK release"
+        samples.append(int(dut.uio_out.value) & 3)
+        await FallingEdge(dut.clk)
+    else:
+        raise AssertionError("Device did not release the bus after EOP")
+
+    assert len(samples) % bit_clocks == 0, "Partial response symbol"
+    symbols = samples[::bit_clocks]
+    assert samples == [level for level in symbols for _ in range(bit_clocks)], "J/K or EOP timing"
+    assert symbols[-3:] == [0, 0, 1]
+    previous, bits = 1, []
+    for symbol in symbols[:-3]:
+        assert symbol in (1, 2)
+        bits.append(int(symbol == previous))
+        previous = symbol
+    assert decode_usb_bits(bits) == expected
+    dut._log.info("Buffered GET_DESCRIPTOR %s (%d data bytes): turnaround %.1f ns",
+                  expected.pid, len(expected.payload), turnaround_ps / 1000)
+
+
+async def run_buffered_get_descriptor(dut, host, address, length, drift, *, fault=None,
+                                      set_address_first=False, descriptor_types=(1,)):
+    complete = 1 << BUFFERED_DESCRIPTOR_COMPLETE
+    error = 1 << BUFFERED_SETUP_ERROR
+    expected_descriptors = {
+        1: bytes.fromhex("1201000100000008 0601000100000008 0601"),
+        2: bytes.fromhex("0902120001010080 010904000000ff02 1000"),
+    }
+    ack_packet = bytes.fromhex("80d2")
+    program, preload = usb_ls_buffered_get_device_descriptor(
+        address, length, set_address_first=set_address_first, include_configuration=2 in descriptor_types)
+    await host.reset()
+    dut.uio_in.value = 1
+    await host.start(program, data=preload, extended=True)
+    for _ in range(16):
+        await FallingEdge(dut.clk)
+        if int(dut.uio_oe.value) & (1 << BUFFERED_SETUP_READY):
+            break
+    else:
+        raise AssertionError("Buffered GET_DESCRIPTOR upload did not arm")
+
+    async def send(packet, eop=(0, 0, 1), *, inactive_until_eop=0):
+        # Include a J gap after the previous packet and start off the core-clock grid.
+        await Timer(803, unit="ns")
+        _, levels = usb_host_waveform(packet)
+        return await send_buffered_usb_symbols(dut, levels + list(eop), drift,
+                                               inactive_until_eop=inactive_until_eop)
+
+    async def expect_silence():
+        for _ in range(300):
+            await FallingEdge(dut.clk)
+            assert int(dut.uio_oe.value) & 3 == 0, "Invalid transfer elicited a reply"
+        assert int(dut.uio_out.value) & (complete | error) == error
+
+    if set_address_first:
+        active = 1 << BUFFERED_ADDRESS_ACTIVE
+
+        async def probe(target, address_active):
+            await send(endpoint_zero_token(0x69, target))
+            for _ in range(300):
+                await FallingEdge(dut.clk)
+                assert int(dut.uio_oe.value) & 3 == 0, f"Unexpected reply to IN at address {target}"
+                assert bool(int(dut.uio_out.value) & active) == address_active
+
+        await send(endpoint_zero_token(0x2D, 0))
+        address_request = bytes((0, 5, address, 0, 0, 0, 0, 0))
+        end = await send(bytes.fromhex("80c3") + address_request + _crc16(address_request))
+        await check_buffered_descriptor_reply(dut, end, ReceivedPacket("ACK"))
+        await probe(address, False)
+        end = await send(endpoint_zero_token(0x69, 0))
+        await check_buffered_descriptor_reply(dut, end, ReceivedPacket("DATA1"))
+        assert int(dut.uio_out.value) & active == 0
+
+        # A short EOP on ACK leaves the old address in use and permits status retry.
+        await send(ack_packet, (0, 1, 1), inactive_until_eop=active)
+        await probe(address, False)
+        end = await send(endpoint_zero_token(0x69, 0))
+        await check_buffered_descriptor_reply(dut, end, ReceivedPacket("DATA1"))
+        assert int(dut.uio_out.value) & active == 0
+        await send(ack_packet, inactive_until_eop=active)
+        assert int(dut.uio_out.value) & active, "Address did not change after the valid status ACK"
+        await probe(0, True)
+
+    for transfer, descriptor_type in enumerate(descriptor_types, start=1):
+        request = bytes((0x80, 0x06, 0, descriptor_type, 0, 0)) + length.to_bytes(2, "little")
+        await send(endpoint_zero_token(0x2D, address))
+        setup_end = await send(bytes.fromhex("80c3") + request + _crc16(request))
+        await check_buffered_descriptor_reply(dut, setup_end, ReceivedPacket("ACK"))
+
+        expected = expected_descriptors[descriptor_type][:length]
+        for start in range(0, len(expected), 8):
+            in_end = await send(endpoint_zero_token(0x69, address))
+            pid = "DATA0" if start == 8 else "DATA1"
+            await check_buffered_descriptor_reply(dut, in_end, ReceivedPacket(pid, expected[start:start + 8]))
+            if fault == "bad host ACK":
+                # A NAK where a host ACK is expected must not advance to the next data packet.
+                await send(bytes.fromhex("805a"))
+                await send(endpoint_zero_token(0x69, address))
+                await expect_silence()
+                return
+            await send(ack_packet)
+
+        await send(endpoint_zero_token(0xE1, address))
+        status_pid = 0xC3 if fault == "status DATA0" else 0x4B
+        status_crc = bytes.fromhex("0001") if fault == "bad status CRC" else _crc16(b"")
+        status_eop = (0, 1, 1) if fault == "short status EOP" else (0, 0, 1)
+        status_end = await send(bytes((0x80, status_pid)) + status_crc, status_eop)
+        if fault is not None:
+            await expect_silence()
+            return
+        await check_buffered_descriptor_reply(dut, status_end, ReceivedPacket("ACK"))
+        await ClockCycles(dut.clk, 12, rising=False)
+        flags = complete if transfer == len(descriptor_types) else 0
+        assert int(dut.uio_out.value) & (complete | error) == flags
+        assert int(dut.uio_oe.value) & 3 == 0
+
+
+@cocotb.test()
+async def test_hardware_usb_nrzi_framed_get_descriptor_60mhz(dut):
+    host = LoaderHost(dut, clock_ps=16_666)
+    for address, length, drift in ((0, 18, 0), (5, 18, -15_000), (5, 18, 15_000), (0, 8, 0), (5, 64, 0)):
+        await run_buffered_get_descriptor(dut, host, address, length, drift)
+
+
+@cocotb.test()
+async def test_hardware_usb_nrzi_framed_get_descriptor_errors_60mhz(dut):
+    host = LoaderHost(dut, clock_ps=16_666)
+    for fault in ("bad host ACK", "status DATA0", "bad status CRC", "short status EOP"):
+        await run_buffered_get_descriptor(dut, host, 0, 18, 0, fault=fault)
+
+
+@cocotb.test()
+async def test_hardware_usb_nrzi_framed_set_address_and_get_descriptor_60mhz(dut):
+    host = LoaderHost(dut, clock_ps=16_666)
+    for address, drift in ((5, 0), (42, -15_000), (113, 15_000)):
+        await run_buffered_get_descriptor(dut, host, address, 18, drift, set_address_first=True)
+
+
+@cocotb.test()
+async def test_hardware_usb_nrzi_framed_set_address_and_both_descriptors_60mhz(dut):
+    host = LoaderHost(dut, clock_ps=16_666)
+    for address, drift, order in ((5, 0, (1, 2)), (42, -15_000, (2, 1)), (113, 15_000, (1, 1, 2))):
+        await run_buffered_get_descriptor(dut, host, address, 18, drift, set_address_first=True,
+                                          descriptor_types=order)
+
+
+@cocotb.test()
 async def test_hardware_burst_rejects_invalid_request(dut):
     host = LoaderHost(dut)
     for address, period, config in (
@@ -1886,6 +2514,166 @@ async def test_hardware_burst_rejects_invalid_request(dut):
             await FallingEdge(dut.clk)
             assert int(dut.uio_oe.value) in (0, 1 << 5)
         assert int(dut.uio_out.value) == 1 << 5, "Burst did not report the fault"
+
+
+@cocotb.test()
+async def test_swd_idcode_parity_and_turnaround_60mhz(dut):
+    loader = LoaderHost(dut, clock_ps=16_666)
+    clock_mask, data_mask = 1 << SWCLK, 1 << SWDIO
+    half_period = 30  # 1 MHz SWCLK at a 60 MHz core clock.
+    # Start, DP, read, address 0, even parity, stop, park.
+    request = (1, 0, 1, 0, 0, 1, 0, 1)
+
+    async def half_cycle(clock_level, host_bit=None):
+        states = []
+        for _ in range(half_period):
+            enables = int(dut.uio_oe.value)
+            assert enables & ~data_mask == 0, "Target drove SWCLK or an unused pin"
+            target_bit = int(bool(int(dut.uio_out.value) & data_mask)) if enables else None
+            if host_bit is not None:
+                assert target_bit is None, "SWDIO contention"
+            line_bit = host_bit if host_bit is not None else (1 if target_bit is None else target_bit)
+            dut.uio_in.value = clock_level * clock_mask | line_bit * data_mask
+            await FallingEdge(dut.clk)
+            enables = int(dut.uio_oe.value)
+            assert enables & ~data_mask == 0
+            states.append(int(bool(int(dut.uio_out.value) & data_mask)) if enables else None)
+            if host_bit is not None:
+                assert states[-1] is None, "Target took SWDIO while the host drove it"
+        return states
+
+    async def upload(idcode):
+        await loader.reset()
+        dut.uio_in.value = clock_mask
+        words, data = swd_idcode(idcode)
+        await loader.start(words, data=data, extended=True)
+        await ClockCycles(dut.clk, 12, rising=False)
+
+    async def send_request(bits):
+        for bit in bits:
+            await half_cycle(0, bit)
+            await half_cycle(1, bit)
+
+    async def read_response(idcode):
+        # CMSIS-DAP samples target data in the low phase before the next rise.
+        # The target may launch ACK[0] only after the turnaround rise.
+        assert await half_cycle(0) == [None] * half_period
+        launch = await half_cycle(1)
+        assert launch[:3] == [None] * 3
+        assert launch[5:] == [1] * (half_period - 5)
+        previous = 1
+        captured = []
+        for index in range(36):
+            low = await half_cycle(0)
+            assert low == [previous] * half_period
+            captured.append(low[-1])
+            high = await half_cycle(1)
+            assert high[:3] == [previous] * 3, "SWDIO changed before the synchronized rise"
+            previous = high[-1]
+            assert high[5:] == [previous] * (half_period - 5)
+            assert (previous is None) == (index == 35), "SWDIO released on the wrong edge"
+
+        assert captured[:3] == [1, 0, 0]
+        data_bits = captured[3:35]
+        assert sum(bit << index for index, bit in enumerate(data_bits)) == idcode
+        assert (sum(data_bits) + captured[35]) % 2 == 0
+        for level in (0, 1):
+            assert await half_cycle(level) == [None] * half_period
+
+    assert sum(request[1:6]) % 2 == 0
+    for idcode in (0x2BA01477, 0x3BA01477):
+        await upload(idcode)
+        await send_request(request)
+        await read_response(idcode)
+        # The host can resume immediately after the return turnaround.
+        await send_request(request)
+        await read_response(idcode)
+
+    bad_parity = request[:5] + (0,) + request[6:]
+    assert sum(bad_parity[1:6]) % 2 == 1
+    await upload(0x2BA01477)
+    await send_request(bad_parity)
+    for _ in range(37):
+        for level in (0, 1):
+            assert await half_cycle(level) == [None] * half_period
+
+
+@cocotb.test()
+async def test_indexed_packet_table_walk(dut):
+    host = LoaderHost(dut)
+    index = 3
+    program = Assembler()
+    program.emit(load_byte(0), 0xC00008 | index, data_seek(56))
+    program.label("row")
+    program.emit(data_read_indexed(index, base=8), data_write_indexed(index, base=40), data_write(),
+                 data_read_indexed(index, base=24))
+    program.target(branch_eq, "verify", 0xFF)
+    program.emit(0xC00008 | index)
+    program.target(jump, "row")
+
+    program.label("verify")
+    # The links visit rows 0, 2, 1. DATA_WRITE appends their payloads using
+    # the ordinary pointer while indexed writes update the corresponding row.
+    for address, expected in ((40, b"\xA5\xB6\xC7"), (56, b"\xA5\xC7\xB6")):
+        program.emit(data_seek(address))
+        for offset, byte in enumerate(expected):
+            program.emit(data_read())
+            label = f"checked_{address}_{offset}"
+            program.target(branch_eq, label, byte)
+            program.emit(HALT)
+            program.label(label)
+    program.emit(drive(1, 1, pin=6), HALT)
+    table = bytearray(27)
+    table[8:11] = b"\xA5\xB6\xC7"
+    table[24:27] = b"\x02\xFF\x01"
+    await host.reset()
+    await host.start(program.assemble(), data=table, extended=True)
+    await ClockCycles(dut.clk, 80, rising=False)
+    assert int(dut.uio_oe.value) == int(dut.uio_out.value) == 1 << 6
+
+
+@cocotb.test()
+async def test_indexed_data_bounds_and_advance(dut):
+    host = LoaderHost(dut)
+    index = 7
+    store_index = 0xC00008 | index
+    load_index = 0xC00000 | index
+    program = Assembler()
+
+    def expect(byte, label):
+        program.target(branch_eq, label, byte)
+        program.emit(HALT)
+        program.label(label)
+
+    program.emit(load_byte(62), store_index, data_read_indexed(index, advance=True))
+    expect(0, "unwritten")
+    program.emit(load_index)
+    expect(63, "advanced_after_read")
+    program.emit(load_byte(0xB2), data_write_indexed(index, advance=True), load_index)
+    expect(64, "advanced_after_write")
+    program.emit(load_byte(0xFE), data_write_indexed(index, advance=True),
+                 data_read_indexed(index, advance=True))
+    expect(0, "out_of_bounds_read")
+    program.emit(load_index)
+    expect(64, "index_unchanged")
+    # 255 + 1 requires a ninth address bit. A truncated sum would alias byte 0.
+    program.emit(load_byte(255), store_index, data_write_indexed(index, base=1),
+                 data_read_indexed(index, base=1))
+    expect(0, "wide_sum")
+    program.emit(data_seek(0), data_read())
+    expect(0x5A, "byte_zero_preserved")
+    program.emit(data_seek(63))
+    program.target(branch_data_end, "fail")
+    program.emit(data_read())
+    expect(0xB2, "last_byte")
+    program.emit(drive(1, 1, pin=6))
+    program.label("fail")
+    program.emit(HALT)
+
+    await host.reset()
+    await host.start(program.assemble(), data=b"\x5A", extended=True)
+    await ClockCycles(dut.clk, 70, rising=False)
+    assert int(dut.uio_oe.value) == int(dut.uio_out.value) == 1 << 6
 
 
 @cocotb.test()
