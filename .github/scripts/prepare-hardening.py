@@ -10,6 +10,15 @@ from urllib.request import urlretrieve
 EXAMPLE = ("https://raw.githubusercontent.com/TinyTapeout/ttihp-cmos5l-sram-example/"
            "15ac9bc8560384d1ca7b24e5df0b7b82357d98db")
 MACRO = "RM_IHPSG13_1P_256x32_c2_bm_bist"
+# Legal row sites just above the SRAM's Metal2 input pins on the 8x4 floorplan.
+# Put the strong output stage near the load, after CTS has inserted hold delays.
+SRAM_INPUT_BUFFER_SITES = {
+    "A_DIN[20]": [289.92, 139.86],
+    "A_DIN[21]": [300.96, 139.86],
+    "A_DIN[22]": [312.00, 139.86],
+    "A_DIN[23]": [323.52, 139.86],
+    "A_WEN": [206.88, 147.42],
+}
 
 
 def main():
@@ -29,7 +38,15 @@ def main():
             "VERILOG_DEFINES": ["VICARIUS_INSTRUCTION_SRAM"],
             "meta": {"flow": "Classic", "substituting_steps": {
                 "+OpenROAD.GeneratePDN": "Project.ExtendPowerStripes",
+                "+OpenROAD.GlobalRouting": "Odb.InsertECOBuffers",
             }},
+            "INSERT_ECO_BUFFERS": [
+                {"target": f"engine.imem/{pin}", "buffer": "sg13cmos5l_buf_8", "placement": site}
+                for pin, site in SRAM_INPUT_BUFFER_SITES.items()
+            ],
+            "RUN_POST_GRT_RESIZER_TIMING": True,
+            # Allow delay repair upstream of the buffer and keep its output as the macro's driver.
+            "RSZ_DONT_TOUCH_RX": r"^eco_buffer_[0-9]+(_net)?$",
             "MACROS": {MACRO: {
                 "instances": {"engine.imem": {"location": [3.36, 3.78], "orientation": "FS"}},
                 "gds": [f"{base}/gds/{MACRO}.gds"],
