@@ -58,9 +58,18 @@ The [frozen source manifest](rtl-freeze.sha256) records the earlier RTL used to 
 
 ## Layout and gate-level checks
 
-The manual [GDS workflow](../.github/workflows/gds.yaml) defaults to a full **60 MHz SRAM** build for the `ihp-sg13cmos5l` PDK. In GitHub Actions, choose **Run workflow** and select the commit's branch. A full run generates the submission artifact, runs Tiny Tapeout precheck and gate-level simulation, and deploys the viewer on `main`. The [docs workflow](../.github/workflows/docs.yaml) builds the datasheet PDF.
+The [GDS workflow](../.github/workflows/gds.yaml) runs a full **60 MHz SRAM** build on pushes to `main` for the `ihp-sg13cmos5l` PDK. A full run generates the submission artifact, runs Tiny Tapeout precheck and gate-level simulation, and deploys the viewer on `main`. The [docs workflow](../.github/workflows/docs.yaml) builds the datasheet PDF.
 
-The routine RTL and docs workflows run on pushes. Use `global-route` with either memory implementation for a shorter congestion and estimated timing check. Leave the toolchain at `auto` to select LibreLane `3.1.0.dev4` for SRAM or `3.1.0rc1` for flip-flops. The SRAM diagnostic uses the same toolchain as its full build so the reports can be compared at matching stages. The manual clock input changes the hardening constraint and build metadata. The compatibility tests use a 20 MHz stimulus, and the targeted transfer tests set their own 60 MHz clock.
+For a manual run, open **Actions → gds → Run workflow** and select the branch.
+
+| Input | Choices | Default |
+| --- | --- | --- |
+| `clock_mhz` | `60`, `48`, or `20` MHz | `60` |
+| `flow` | `full` for GDS and follow-on checks, or `global-route` for routing congestion and estimated timing | `full` |
+| `instruction_memory` | `sram` for the IHP macro, or `flops` for flip-flop memory | `sram` |
+| `librelane_version` | `auto`, `3.1.0rc1`, or `3.1.0.dev4` | `auto` |
+
+The auto toolchain selects LibreLane `3.1.0.dev4` for SRAM and `3.1.0rc1` for flip-flops. The clock input sets the hardening constraint and build metadata. The compatibility tests use a 20 MHz stimulus, and the targeted transfer tests set their own 60 MHz clock.
 
 To run the SRAM RTL variant locally, place the IHP `RM_IHPSG13_1P_256x32_c2_bm_bist.v` and `RM_IHPSG13_1P_core_behavioral_bm_bist.v` models in one directory and run `python test/run_rtl.py --sram-model-dir PATH`.
 

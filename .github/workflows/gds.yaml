@@ -1,6 +1,8 @@
 name: gds
 
 on:
+  push:
+    branches: [main]
   workflow_dispatch:
     inputs:
       clock_mhz:
@@ -28,7 +30,9 @@ jobs:
   gds:
     runs-on: ubuntu-26.04
     env:
-      HARDENING_VERSION: ${{ (inputs.librelane_version != 'auto' && inputs.librelane_version) || (inputs.instruction_memory == 'sram' && '3.1.0.dev4') || '3.1.0rc1' }}
+      CLOCK_MHZ: ${{ github.event.inputs.clock_mhz || '60' }}
+      MEMORY: ${{ github.event.inputs.instruction_memory || 'sram' }}
+      HARDENING_VERSION: ${{ (github.event.inputs.librelane_version != 'auto' && github.event.inputs.librelane_version) || (github.event.inputs.instruction_memory != 'flops' && '3.1.0.dev4') || '3.1.0rc1' }}
     steps:
       - name: checkout repo
         uses: actions/checkout@v7
@@ -36,13 +40,10 @@ jobs:
           submodules: recursive
 
       - name: Configure hardening experiment
-        env:
-          CLOCK_MHZ: ${{ inputs.clock_mhz }}
-          MEMORY: ${{ inputs.instruction_memory }}
         run: python3 .github/scripts/prepare-hardening.py --clock "$CLOCK_MHZ" --memory "$MEMORY"
 
       - name: Checkout Tiny Tapeout tools for diagnostics
-        if: inputs.flow == 'global-route'
+        if: github.event.inputs.flow == 'global-route'
         uses: actions/checkout@v7
         with:
           repository: TinyTapeout/tt-support-tools
@@ -50,13 +51,13 @@ jobs:
           path: tt
 
       - name: Set up Python for diagnostics
-        if: inputs.flow == 'global-route'
+        if: github.event.inputs.flow == 'global-route'
         uses: actions/setup-python@v7
         with:
           python-version: '3.11'
 
       - name: Run through global-routing STA
-        if: inputs.flow == 'global-route'
+        if: github.event.inputs.flow == 'global-route'
         timeout-minutes: 90
         env:
           PDK_ROOT: /home/runner/pdk
@@ -72,10 +73,10 @@ jobs:
             --to OpenROAD.STAMidPNR-3 src/config_merged.json
 
       - name: Upload diagnostic timing and congestion reports
-        if: always() && inputs.flow == 'global-route'
+        if: always() && github.event.inputs.flow == 'global-route'
         uses: actions/upload-artifact@v4
         with:
-          name: global-route-${{ inputs.instruction_memory }}-${{ inputs.clock_mhz }}mhz
+          name: global-route-${{ env.MEMORY }}-${{ env.CLOCK_MHZ }}mhz
           path: |
             runs/diagnostic/**/*.rpt
             runs/diagnostic/**/*.log
@@ -85,7 +86,7 @@ jobs:
             runs/diagnostic/**/*congestion*
 
       - name: Build GDS
-        if: inputs.flow == 'full'
+        if: github.event.inputs.flow != 'global-route'
         uses: TinyTapeout/tt-gds-action@ttihp27a
         with:
           pdk: ihp-sg13cmos5l
@@ -93,17 +94,17 @@ jobs:
           librelane-version: ${{ env.HARDENING_VERSION }}
 
       - name: Save reports from failed full builds
-        if: failure() && inputs.flow == 'full'
+        if: failure() && github.event.inputs.flow != 'global-route'
         uses: actions/upload-artifact@v4
         with:
-          name: failed-gds-reports-${{ inputs.instruction_memory }}-${{ inputs.clock_mhz }}mhz
+          name: failed-gds-reports-${{ env.MEMORY }}-${{ env.CLOCK_MHZ }}mhz
           path: |
             runs/wokwi/*-openroad-stapostpnr/
             runs/wokwi/*-openroad-irdropreport/*.log
             runs/wokwi/*-openroad-irdropreport/*.rpt
 
   precheck:
-    if: inputs.flow == 'full'
+    if: github.event.inputs.flow != 'global-route'
     needs: gds
     runs-on: ubuntu-26.04
     steps:
@@ -111,7 +112,7 @@ jobs:
         uses: TinyTapeout/tt-gds-action/precheck@ttihp27a
 
   gl_test:
-    if: inputs.flow == 'full'
+    if: github.event.inputs.flow != 'global-route'
     needs: gds
     runs-on: ubuntu-26.04
     steps:
@@ -124,7 +125,7 @@ jobs:
         uses: TinyTapeout/tt-gds-action/gl_test@ttihp27a
 
   viewer:
-    if: inputs.flow == 'full' && github.ref == 'refs/heads/main'
+    if: github.event.inputs.flow != 'global-route' && github.ref == 'refs/heads/main'
     needs: gds
     runs-on: ubuntu-26.04
     permissions:
