@@ -2,7 +2,7 @@
 
 [Project overview](../README.md) · [Demo and bench guide](bench.md) · [Verification](../test/README.md)
 
-These uploaded programs run on the frozen Vicarius RTL at 20 MHz. The cocotb host models the low-speed USB bus as digital pad signals. Physical USB requires a suitable electrical interface and remains unverified.
+The USB programs run in simulation at 20 MHz. The image that serves both descriptors uses the expanded Vicarius RTL. The cocotb host models the low-speed USB bus as digital pad signals. Physical USB requires a suitable electrical interface and remains unverified.
 
 ## Generate an upload file
 
@@ -16,6 +16,14 @@ python test/usb_ls_descriptor_program.py > usb_descriptor.nibbles
 python test/usb_ls_descriptor_program.py --device > usb_device_descriptor.nibbles
 python test/usb_ls_descriptor_program.py --set-address 5 > usb_set_address.nibbles
 python test/usb_ls_combined_program.py > usb_address_and_descriptor.nibbles
+python test/usb_ls_combined_program.py --configuration > usb_both_descriptors.nibbles
+python test/usb_ls_combined_program.py --set-configuration > usb_set_configuration.nibbles
+python test/usb_ls_combined_program.py --get-configuration > usb_get_configuration.nibbles
+python test/usb_ls_combined_program.py --get-status > usb_get_status.nibbles
+python test/usb_ls_combined_program.py --get-interface > usb_get_interface.nibbles
+python test/usb_ls_combined_program.py --set-interface > usb_set_interface.nibbles
+python test/usb_ls_combined_program.py --get-interface-status > usb_get_interface_status.nibbles
+python test/usb_ls_combined_program.py --get-endpoint-status > usb_get_endpoint_status.nibbles
 ```
 
 | Program | Used of 128 slots | Free slots |
@@ -27,6 +35,19 @@ python test/usb_ls_combined_program.py > usb_address_and_descriptor.nibbles
 | Low-speed USB GET_DESCRIPTOR 18-byte device control read | 128 | 0 |
 | Low-speed USB SET_ADDRESS status and address switch | 107 | 21 |
 | Low-speed USB SET_ADDRESS and 18-byte device descriptor in one upload | 128 | 0 |
+
+| Extended upload ends after | Instruction slots used | Buffer bytes used |
+| --- | ---: | ---: |
+| Both descriptor reads | 211 | 32 |
+| SET_CONFIGURATION | 242 | 32 |
+| GET_CONFIGURATION | 245 | 59 |
+| Device GET_STATUS | 256 | 59 |
+| GET_INTERFACE | 254 | 64 |
+| SET_INTERFACE and a second GET_INTERFACE | 256 | 64 |
+| Interface GET_STATUS | 255 | 64 |
+| Endpoint 0 GET_STATUS | 256 | 64 |
+
+The [extended frame](isa.md#upload-frame) allows 256 instruction slots and 64 data bytes.
 
 ## Packet transmission
 
@@ -116,7 +137,59 @@ The initial prototype required 147 instructions. In the compact version, a marke
 
 Cocotb verifies the full sequence at nominal and ±0.2% host rates. All seven device responses start 2.11–2.42 µs after the host packet's SE0-to-J edge. The final ACK ends the transfer, releases the bus, and leaves `uio[4]` high. The image handles a fixed address and descriptor fixture. An unexpected packet halts the script, and USB hardware and enumeration remain unverified.
 
+## Both descriptors in one upload
+
+Generate `usb_both_descriptors.nibbles` with `--configuration`. One extended upload serves SET_ADDRESS at address zero, then the 18-byte device descriptor and the 18-byte configuration descriptor at address **113**, endpoint zero. The device commits the address after the host ACKs the zero-length status reply. Each descriptor uses three IN replies of **8, 8, and 2 bytes** with DATA1, DATA0, and DATA1, then a final OUT status transaction. The completion pin rises after the configuration status ACK.
+
+The configuration bytes are `09 02 12 00 01 01 00 80 01 09 04 00 00 00 FF 02 10 00`. They describe one vendor-specific interface with no extra endpoints. The firmware reuses one transmit buffer and advances its packet schedule on each host ACK. It supports the trailing single-symbol case produced by bit stuffing in this profile.
+
+Cocotb runs the entire upload at a **20 MHz core clock** with nominal and ±0.2% host rates. It checks both descriptor payloads, CRCs, toggles, zero-length status, turnaround, and bus release. All 12 device responses started **2.11–2.42 µs** after the corresponding host packet's SE0-to-J edge. The profile expects these fixed requests in order.
+
+## Selecting the configuration
+
+Use `--set-configuration` to extend the same upload. After SET_ADDRESS and both 18-byte descriptor reads, the program accepts SET_CONFIGURATION for the advertised value `1` at address 113, endpoint zero. The host sends SETUP and DATA0 containing `00 09 01 00 00 00 00 00`. Vicarius ACKs the request and returns zero-length DATA1 in response to the status-stage IN. It raises `uio[4]` after the host ACKs that packet. A corrupt status ACK leaves the pin low. [USB 2.0 specification, §9.4.7](https://www.usb.org/document-library/usb-20-specification)
+
+The complete image uses **242 instruction words and 32 buffer bytes**. It serves the fixed sequence above and halts after completion or a rejected packet.
+
+## Reading back the configuration
+
+The `--get-configuration` upload extends the sequence through a readback at address 113, endpoint zero. After the host ACKs SET_CONFIGURATION's status packet, Vicarius accepts GET_CONFIGURATION with request bytes `80 08 00 00 00 00 01 00`. On IN it returns a one-byte DATA1 payload of `01`. It waits for the host ACK and then ACKs the host's OUT and zero-length DATA1 status transaction. The completion pin rises after this final status stage. [USB 2.0 specification, §9.4.2](https://www.usb.org/document-library/usb-20-specification)
+
+The image uses **245 instruction words and 59 buffer bytes**. Preloading separate SET_CONFIGURATION and GET_CONFIGURATION request templates saves instruction slots. The receiver checks the single trailing J symbol from bit stuffing in the GET_CONFIGURATION request before checking EOP. Cocotb verifies the full sequence at 20 MHz and checks that a corrupt SET_CONFIGURATION status ACK prevents readback.
+
+### Device status after configuration readback
+
+The `--get-status` upload continues the same sequence at address 113, endpoint zero. The device accepts the GET_STATUS request `80 00 00 00 00 00 02 00` after the GET_CONFIGURATION status stage. It returns DATA1 with payload `00 00`, consistent with a bus-powered device with remote wakeup disabled. The completion pin rises after it ACKs the host's OUT status stage. [USB 2.0 specification, §9.4.5](https://www.usb.org/document-library/usb-20-specification)
+
+The image uses **256 instruction words and 59 buffer bytes**. It shares common receive entry points and overwrites the spent SET_CONFIGURATION request and descriptor reply templates with the GET_STATUS packets. Cocotb checks the full sequence at 20 MHz with nominal USB timing and ±2,000 ppm host rate offsets. It checks both status bytes, the DATA PID and CRC, turnaround timing, and bus release.
+
+### Interface alternate setting after device status
+
+The `--get-interface` upload continues the sequence at address 113, endpoint zero. After the device GET_STATUS status stage, it accepts GET_INTERFACE for interface 0 with request bytes `81 0A 00 00 00 00 01 00`. The device returns one byte, `00`, as DATA1. This matches alternate setting 0 in the configuration descriptor. The completion pin rises after the device ACKs the final OUT status transaction. [USB 2.0 specification, §9.4.4](https://www.usb.org/document-library/usb-20-specification)
+
+The image uses **254 instruction words and 64 buffer bytes**. It shares the configuration readback handler and rewrites its expected SETUP data for the interface request. The interface response is preloaded. Cocotb checks the full sequence at 20 MHz with nominal USB timing and ±2,000 ppm host rate offsets, including the exact payload, CRC, turnaround, and the final status handshake.
+
+### Select and read back interface 0
+
+The `--set-interface` upload continues after the first GET_INTERFACE. The host sends SET_INTERFACE request bytes `01 0B 00 00 00 00 00 00` to select interface 0, alternate setting 0. The device ACKs the SETUP data and returns a zero-length DATA1 in the IN status stage. After the host ACK, a second GET_INTERFACE returns `00`. The completion pin rises when the device ACKs that readback's OUT status stage. [USB 2.0 specification, §9.4.10](https://www.usb.org/document-library/usb-20-specification)
+
+This upload uses **256 instruction words and 64 buffer bytes**. It shares the control write handler with SET_CONFIGURATION and reuses the GET_INTERFACE handler for the second read. Cocotb verifies the original descriptor bytes, both interface readbacks, packet CRCs, the status handshakes, and turnaround at 20 MHz with nominal USB timing and ±2,000 ppm host rate offsets. The host model leaves 2.4 µs of idle time after the first GET_INTERFACE's final ACK releases the bus for the SET_INTERFACE template rewrite.
+
+### Interface status after the second GET_INTERFACE
+
+The `--get-interface-status` upload extends the sequence with the interface-recipient GET_STATUS request `81 00 00 00 00 00 02 00` for interface 0. On IN the device returns DATA1 with payload `00 00`. The completion pin rises after the device ACKs the host's OUT status stage. [USB 2.0 specification, §9.4.5](https://www.usb.org/document-library/usb-20-specification)
+
+This upload uses **255 instruction words and 64 buffer bytes**. This profile changes the vendor-defined `bInterfaceProtocol` from `0x10` to `0x00`, so the last DATA1 packet of the full configuration descriptor can also serve both GET_STATUS replies. Cocotb verifies the sequence at 20 MHz and at nominal and ±2,000 ppm host rates, including both GET_INTERFACE readbacks, the two status bytes, CRC, turnaround, and the final status handshake. The host model allows 56 system clocks after each descriptor data ACK and an extra eight clocks before the final interface GET_STATUS to accommodate the packed template writes.
+
+### Endpoint 0 status after interface status
+
+The `--get-endpoint-status` upload continues with the endpoint-recipient GET_STATUS request `82 00 00 00 00 00 02 00` for endpoint address `0x00`. The device returns DATA1 with payload `00 00`, with the endpoint halt bit clear. The completion pin rises after the device ACKs the host's OUT status stage. [USB 2.0 specification, §9.4.5](https://www.usb.org/document-library/usb-20-specification)
+
+This upload uses **256 instruction words and 64 buffer bytes**. The three GET_STATUS requests share a handler and response record. The transmitter uses one bit loop and primes the shift marker through synchronized pad feedback before each byte. Cocotb checks the full sequence at 20 MHz with nominal USB timing and ±2,000 ppm host rate offsets, including each status payload, CRC, turnaround, and the final handshake.
+
 ## Configuration descriptor fit check
+
+The following experiments were made against the original 128-word capacity.
 
 The trial added an 18-byte GET_DESCRIPTOR request for configuration index zero at address 113, after the device descriptor's status stage. The response contained a nine-byte configuration descriptor and one nine-byte vendor-specific interface descriptor with zero additional endpoints. The trial budget covered all three data packets and the status handshake. Two of the configuration packets needed one partial wire byte after USB bit stuffing. [USB 2.0 specification, §§9.6.3 and 9.6.5](https://www.usb.org/document-library/usb-20-specification)
 

@@ -69,6 +69,9 @@ Extended `DATA_SEEK` uses bits 5–0. The buffer pointer saturates at 64 in exte
 | LOAD_PAIR | Opcode `8`, bits 19–18 set to `10`, register pair in bits 17–16, high and low bytes in bits 15–0. | Load adjacent scratch registers `2*pair` and `2*pair+1`. |
 | DATA_SEEK | Bits 23–16 are `0x8C`, bits 15–5 are zero, and bits 4–0 select a buffer address. | Set the data pointer to address 0–31. |
 | DATA_READ / DATA_WRITE | `0x8D0000` reads and `0x8D0001` writes. | Move a byte between the selected buffer address and the shift register, then advance the data pointer. |
+| BURST_PERIOD | `0x8F0ppp`. | Set the serial period in core clocks. Clocked exchange uses this as a half-period. Timed TX uses it as one bit period. |
+| BURST_PINS | `0x8F1ppp`. Bits 11:9 select clock, 8:6 TX, 5:3 RX, 2 idle high, 1 sample on the trailing edge, and 0 LSB first. | Map the serial pins and choose the sample edge and bit order. Timed TX uses the TX pin and bit order. |
+| BURST_TRANSFER | `0x8F2000` plus bit 7 for an external clock, bit 6 for timed TX, and bits 5:0 for byte count minus one. Clear both mode bits for a generated clock. | Transfer 1–64 bytes starting at the data pointer and wait for completion. Either clocked mode writes received bytes back over transmitted bytes. Setting both mode bits reports a fault. |
 | SCRATCH | Opcode `C`, bits 19–4 zero, store flag in bit 3, scratch register in bits 2–0. | Move a byte between the shift register and one of eight scratch registers. Set bit 3 to store. |
 
 ### Branches and timing
@@ -123,6 +126,27 @@ The data pointer starts at zero on RUN. Preloaded bytes start at address 0.
 Each DATA_READ or DATA_WRITE advances the pointer by one up to the frame's buffer limit. Writing to an address
 extends the end of the written data if necessary. Unwritten addresses read as
 zero, including gaps before the end. Reset empties the buffer.
+
+### Buffered transfers
+
+Use an extended upload frame for the burst instructions. The program configures the pins, seeks to the first buffer byte, and starts the transfer. Generated-clock exchanges use a half-period of 4–4095 core clocks. Timed TX uses one push-pull output and a period of 2–4095 core clocks. Either clocked mode requires three distinct pins. All modes use the existing writable data buffer. Uninitialized bytes transmit as zero.
+
+For an external clock, use `configure_burst(None, clock=6, tx=2, rx=4)` and `burst_transfer(length, external_clock=True)`. This example mapping takes SCK on `uio[6]`, sends on `uio[2]`, and receives on `uio[4]` in mode 0 and MSB first. The external controller holds SCK at the configured idle level until the burst is armed, then supplies both edges of each bit. The clock and RX pins are inputs during the transfer. The engine advances on synchronized edges and can wait indefinitely while the clock pauses. The final trailing edge completes the burst. Keep the software clock and RX pins released before and after the transfer. The 60 MHz RTL tests use at least six core clocks between external edges and keep RX stable across the sampling edge.
+
+The burst controls its selected pins until completion, then restores the program's previous pin state. For SPI, the program drives SCK to its selected idle level before starting and controls chip select separately. Clocked exchange samples the synchronized input and stores each received byte in place. Timed TX leaves the buffer intact. The software data pointer stays at the starting address.
+
+On success, the shift register receives `0`. A transfer with missing pin configuration, invalid timing or pin assignments, or a range beyond the buffer receives `1` and leaves the pins and buffer alone. Reset stops the burst and releases the pins. Use the burst instructions only on the revised RTL.
+
+This five-word upload sends 16 raw bits at 1.5 Mbit/s on `uio[6]` with a 60 MHz core clock. The output returns high after the final bit.
+
+```python
+from burst_program import burst_transfer, configure_burst
+from uart_program import HALT, drive, print_upload
+
+program = [drive(1, 8, pin=6), *configure_burst(40, tx=6),
+           burst_transfer(2, timed_tx=True), HALT]
+print_upload(program, data=b"\x52\xA6", extended=True)
+```
 
 ## Assemble a program
 

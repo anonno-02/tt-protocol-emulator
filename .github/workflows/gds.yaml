@@ -1,52 +1,109 @@
 name: gds
 
 on:
-  push:
   workflow_dispatch:
     inputs:
       clock_mhz:
         description: Clock target for this hardening run
         type: choice
-        options: ['20', '60', '48']
-        default: '20'
+        options: ['60', '48', '20']
+        default: '60'
+      flow:
+        description: Stop after global-routing STA or generate a full GDS
+        type: choice
+        options: [full, global-route]
+        default: full
+      instruction_memory:
+        description: Instruction memory implementation
+        type: choice
+        options: [sram, flops]
+        default: sram
+      librelane_version:
+        description: Toolchain (auto uses the reference version for SRAM)
+        type: choice
+        options: ['auto', '3.1.0rc1', '3.1.0.dev4']
+        default: 'auto'
 
 jobs:
   gds:
     runs-on: ubuntu-26.04
+    env:
+      HARDENING_VERSION: ${{ (inputs.librelane_version != 'auto' && inputs.librelane_version) || (inputs.instruction_memory == 'sram' && '3.1.0.dev4') || '3.1.0rc1' }}
     steps:
       - name: checkout repo
         uses: actions/checkout@v7
         with:
           submodules: recursive
 
-      - name: Set timing target
-        if: github.event_name == 'workflow_dispatch' && inputs.clock_mhz != '20'
+      - name: Configure hardening experiment
         env:
           CLOCK_MHZ: ${{ inputs.clock_mhz }}
-        run: |
-          python3 - <<'PY'
-          import json
-          import os
-          import re
-          from pathlib import Path
+          MEMORY: ${{ inputs.instruction_memory }}
+        run: python3 .github/scripts/prepare-hardening.py --clock "$CLOCK_MHZ" --memory "$MEMORY"
 
-          mhz = int(os.environ["CLOCK_MHZ"])
-          config = Path("src/config.json")
-          settings = json.loads(config.read_text())
-          settings["CLOCK_PERIOD"] = 1000 / mhz
-          config.write_text(json.dumps(settings, indent=2) + "\n")
-          info = Path("info.yaml")
-          text, count = re.subn(r"(?m)^(  clock_hz:\s*)\d+", rf"\g<1>{mhz * 1_000_000}", info.read_text())
-          assert count == 1
-          info.write_text(text)
-          PY
+      - name: Checkout Tiny Tapeout tools for diagnostics
+        if: inputs.flow == 'global-route'
+        uses: actions/checkout@v7
+        with:
+          repository: TinyTapeout/tt-support-tools
+          ref: a329b99ef7e38e8c7953c06e2a02fb94bf67dbdd
+          path: tt
+
+      - name: Set up Python for diagnostics
+        if: inputs.flow == 'global-route'
+        uses: actions/setup-python@v7
+        with:
+          python-version: '3.11'
+
+      - name: Run through global-routing STA
+        if: inputs.flow == 'global-route'
+        timeout-minutes: 90
+        env:
+          PDK_ROOT: /home/runner/pdk
+        run: |
+          pip install -r tt/requirements.txt "librelane==$HARDENING_VERSION"
+          mkdir -p "$PDK_ROOT" runs/diagnostic
+          ./tt/tt_tool.py --pdk ihp-sg13cmos5l --create-user-config
+          image="ghcr.io/librelane/librelane:$HARDENING_VERSION"
+          docker pull "$image" || docker pull "$image" || docker pull "$image"
+          python -m librelane --pdk-root "$PDK_ROOT" --docker-no-tty --dockerized \
+            --pdk-root "$PDK_ROOT" --pdk ihp-sg13cmos5l --run-tag diagnostic \
+            --force-run-dir runs/diagnostic --hide-progress-bar \
+            --to OpenROAD.STAMidPNR-3 src/config_merged.json
+
+      - name: Upload diagnostic timing and congestion reports
+        if: always() && inputs.flow == 'global-route'
+        uses: actions/upload-artifact@v4
+        with:
+          name: global-route-${{ inputs.instruction_memory }}-${{ inputs.clock_mhz }}mhz
+          path: |
+            runs/diagnostic/**/*.rpt
+            runs/diagnostic/**/*.log
+            runs/diagnostic/**/state_*.json
+            runs/diagnostic/resolved.json
+            runs/diagnostic/**/runtime.txt
+            runs/diagnostic/**/*congestion*
 
       - name: Build GDS
+        if: inputs.flow == 'full'
         uses: TinyTapeout/tt-gds-action@ttihp27a
         with:
-          pdk: ihp-sg13cmos5l # or ihp-sg13g2
+          pdk: ihp-sg13cmos5l
+          tools-ref: a329b99ef7e38e8c7953c06e2a02fb94bf67dbdd
+          librelane-version: ${{ env.HARDENING_VERSION }}
+
+      - name: Save reports from failed full builds
+        if: failure() && inputs.flow == 'full'
+        uses: actions/upload-artifact@v4
+        with:
+          name: failed-gds-reports-${{ inputs.instruction_memory }}-${{ inputs.clock_mhz }}mhz
+          path: |
+            runs/wokwi/*-openroad-stapostpnr/
+            runs/wokwi/*-openroad-irdropreport/*.log
+            runs/wokwi/*-openroad-irdropreport/*.rpt
 
   precheck:
+    if: inputs.flow == 'full'
     needs: gds
     runs-on: ubuntu-26.04
     steps:
@@ -54,6 +111,7 @@ jobs:
         uses: TinyTapeout/tt-gds-action/precheck@ttihp27a
 
   gl_test:
+    if: inputs.flow == 'full'
     needs: gds
     runs-on: ubuntu-26.04
     steps:
@@ -66,7 +124,7 @@ jobs:
         uses: TinyTapeout/tt-gds-action/gl_test@ttihp27a
 
   viewer:
-    if: github.event_name != 'workflow_dispatch' || inputs.clock_mhz == '20'
+    if: inputs.flow == 'full' && github.ref == 'refs/heads/main'
     needs: gds
     runs-on: ubuntu-26.04
     permissions:

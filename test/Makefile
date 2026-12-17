@@ -6,7 +6,7 @@ SIM ?= icarus
 FST ?= -fst # Use more efficient FST format
 TOPLEVEL_LANG ?= verilog
 SRC_DIR = $(PWD)/../src
-PROJECT_SOURCES = project.v loader.v engine.v
+PROJECT_SOURCES = project.v loader.v engine.v burst.v
 
 ifneq ($(GATES),yes)
 
@@ -32,6 +32,12 @@ VERILOG_SOURCES += $(PDK_LIBS_REF)/$(PDK_CELL_PREFIX)_stdcell/verilog/$(PDK_CELL
 
 # this gets copied in by the GDS action workflow
 VERILOG_SOURCES += $(PWD)/gate_level_netlist.v
+# Only SRAM-backed GDS variants reference the foundry macro.
+ifneq ($(shell grep -l 'RM_IHPSG13_1P_256x32_c2_bm_bist' gate_level_netlist.v 2>/dev/null),)
+SRAM_MODELS = $(PDK_LIBS_REF)/$(PDK_CELL_PREFIX)_sram/verilog
+VERILOG_SOURCES += $(SRAM_MODELS)/RM_IHPSG13_1P_core_behavioral_bm_bist.v
+VERILOG_SOURCES += $(SRAM_MODELS)/RM_IHPSG13_1P_256x32_c2_bm_bist.v
+endif
 
 endif
 

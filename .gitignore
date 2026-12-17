@@ -44,5 +44,8 @@ __pycache__/
 /tt_submission/
 /src/user_config.json
 /src/config_merged.json
+/src/pdn_cfg.tcl
+/librelane_plugin_sram_pdn.py
+/odb_stripes.py
 *.gds
 *.oas

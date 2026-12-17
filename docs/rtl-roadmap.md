@@ -1,12 +1,12 @@
 # Vicarius RTL roadmap
 
-**Build a larger, compatible baseline first. Then add one programmable transfer datapath that can move a stream of bits without executing instructions between bits.** The uploaded program will still decide what a packet means, which response to send, and when to change protocol state.
+**Keep the routed 256-word SRAM design as the release baseline.** The transfer candidate adds a programmable burst datapath that moves a stream of bits while the engine waits on one instruction. The uploaded program still decides which response to send and when to change protocol state.
 
-## Why revise the RTL
+## Current baseline
 
-The current design sends and receives low-speed USB in simulation at 20 MHz. SET_ADDRESS and the first 18-byte descriptor use all 128 instruction slots and all 32 data bytes. The best prototype that adds the configuration descriptor needs 181 words and 32 bytes. That number is an assembly budget for an over-limit prototype. Its full transfer timing and behavior still need verification. [Current ISA](isa.md) · [USB measurements](usb.md#configuration-descriptor-fit-check)
+The 256-word design serves SET_ADDRESS, both 18-byte descriptors, configuration and interface requests, and all three endpoint-zero GET_STATUS variants in one scripted low-speed USB upload. At the final checkpoint the image fills all 256 instruction slots and 64 data bytes. The local cocotb suite covers the sequence at 20 MHz. [Current ISA](isa.md) · [USB program measurements](usb.md#generate-an-upload-file)
 
-The USB result exposes two distinct constraints. Byte checks, transmit-template updates, and packet sequencing fill the program store. Higher-rate interfaces add a timing constraint. The memory revision addresses the first constraint, and the transfer datapath addresses per-bit work.
+The SRAM variant passed GDS, power-grid checks, LVS, and Tiny Tapeout precheck at a 60 MHz core constraint. Worst post-route setup and hold slack were +3.7366 ns and +0.1232 ns. The gate-level job passed all 36 tests at 20 MHz stimulus, and the eight newer USB cases passed locally on that same netlist. The timing report recorded up to four maximum-slew violations per corner. [GitHub run](https://github.com/anonno-02/tt-protocol-emulator/actions/runs/49535991884) · [Verification details](../test/README.md#recorded-results)
 
 Jane Street asks for post-fabrication programmability. UART, SPI, and I²C are the starting point. Low-speed USB and 10 Mbit/s Ethernet are stretch targets. The design must fit the IHP CMOS5L 8×4 shuttle allocation and pass the Tiny Tapeout flow. [Competition rules and FAQ](https://blog.janestreet.com/protocol-emulator-asic-competition/) · [Tiny Tapeout constraints](https://tinytapeout.com/competitions/jane-street-tt-protocol-emulator/)
 
@@ -24,28 +24,27 @@ The table gives nominal timing budgets. Receiver phase, synchronization, turnaro
 
 Carry the selected clock through the program generator, uploader, cocotb clock, Tiny Tapeout clock metadata, and hardening constraint. Compile cycle-based delays and timer thresholds for the selected clock. Run legacy firmware at 20 MHz. Use a measured board or external clock for fast hardware tests and check its accuracy against the protocol budget. [Demo-board clock measurement](https://blog.janestreet.com/protocol-emulator-asic-competition/#design)
 
-## 1. Establish a compatible 256-word baseline
+## 1. Finish verifying the 256-word baseline
 
-Start with **256 × 24-bit instruction words and 64 bytes of packet data** on the existing pinout. Prove legacy behavior at 20 MHz and measure the candidate against the 60 MHz constraint before adding the transfer datapath. The arrays would contain 6,656 raw storage bits, up from 3,328, before validity bits and control logic. The 181-word experiment leaves 75 instruction slots under this proposed ceiling, if it assembles and runs correctly after migration. Make the depths parameters so synthesis can also measure the existing sizes for comparison. The previous GDS run reported 35.8% utilization at one detailed-placement stage and no final setup or hold violations at 20 MHz. Doubling the raw storage makes a fresh synthesis and routing run necessary. [Previous GDS run](https://github.com/anonno-02/tt-protocol-emulator/actions/runs/48721581420)
+The expanded loader accepts legacy frames and a versioned extended frame. The SRAM variant uses one IHP 256 × 32 macro for uploaded 24-bit instructions and keeps the 64-byte data buffer in standard cells. The memory reads the next program counter on the edge that updates it, including taken branches. Stalled instructions reread their current address. The local regression checks both memory implementations. [Upload frame](isa.md#upload-frame) · [Tiny Tapeout CMOS5L SRAM example](https://github.com/TinyTapeout/ttihp-cmos5l-sram-example)
 
-1. Update the loader, engine, assembler, board loader, and test fixture together. Widen instruction addresses to eight bits, and represent the length and the next program counter with nine bits so falling through word 255 stops at 256. Extend the branch forms the compiler needs while keeping existing encodings and cycle timing valid. Keep the short masked branch available with its current destination range. Widen data addresses, counts, and bounds independently.
-2. Keep the legacy upload frame and reserve its invalid zero-length prefix for a versioned extended frame. Define the extended instruction count as length minus one to represent all 256 words in eight bits. Include an explicit data length and require the complete frame and RUN marker before execution. Round-trip the frame through the assembler and board loader.
-3. Check upload boundaries at words 127, 128, 255, and 256, branch and return across address 127, first and last data bytes, over-limit lengths, and reset during loading or execution. Run the existing RTL and assembler regression with legacy frames. Verify that old pin-level timing still matches.
-4. Reassemble the best combined USB prototype with real relocations. Verify SET_ADDRESS and both 18-byte reads in one upload, including address commit after the host ACK, old-address rejection, payloads, toggles, CRCs, status, bus release, and turnaround. Keep this as a capacity checkpoint for the revision.
+The 60 MHz SPI regression uses 300 core clocks per half-period to preserve the firmware demo's 100 kHz wire clock. It checks all four modes against the peripheral model. The 20 MHz tests continue to cover the existing uploads.
 
-**Exit gate.** Use the same Tiny Tapeout hardening flow to compare mapped cell area, congestion, and setup and hold slack. Check the instruction-store read, decode, and branch path early at 60 MHz. If it misses, identify the critical path before changing the fetch or memory implementation, then evaluate the 48 MHz fallback. Require routed timing closure, GDS, precheck, and gate-level regression at the selected rate before claiming it. Retain the 20 MHz regression as the compatibility check. If standard-cell memory dominates area or delay, measure a supported SRAM macro and account for its read latency before adopting it. [Tiny Tapeout guidance on memory and placement](https://tinytapeout.com/competitions/jane-street-tt-protocol-emulator/#how-much-fits)
+The baseline slew warnings were on `engine.imem/A_DIN[23:20]`. The four nets had approximately 90–127 fF of extracted wire capacitance and each was driven by a single-strength input buffer. The candidate registers the input nibble before the loader uses it. Local Yosys synthesis confirmed that these SRAM inputs now have register drivers. [Baseline timing reports](https://github.com/anonno-02/tt-protocol-emulator/actions/runs/49535991884/artifacts/16878363184)
+
+The generated-clock candidate passed the 60 MHz global-route check, full GDS build, Tiny Tapeout precheck, and all 36 GitHub gate-level tests. All four SRAM inputs met their extracted slew limits in all three corners. The smallest margin was 15.6 ps at the slow corner. [Full-build results](../test/README.md#full-transfer-build-at-60-mhz)
 
 ## 2. Put timed bit transfers in reusable hardware
 
-Add one **programmable transfer datapath** alongside the existing control engine. The first version owns the selected pins for a bounded transfer and returns completion or a fault to the program. It reads or writes the existing data RAM directly. The control engine waits for completion, which keeps arbitration and pin ownership simple for the first implementation.
+The first **programmable transfer datapath** owns the selected pins for a bounded transfer and returns completion status to the program. It reads or writes the existing data RAM while the engine waits. The 2.5 MHz SPI burst ran at 60 MHz in all four modes and both bit orders. It exchanged three bytes with continuous SCK under one chip-select assertion and reduced the firmware from 91–99 words to 23. The timed mode emitted a raw 1.5 Mbit/s two-byte stream with 40 core clocks per bit. [Burst instruction reference](isa.md#buffered-transfers)
 
 | Hardware capability | Program controls | First proof |
 | --- | --- | --- |
-| Clocked serial shift | Data and clock pin mapping, generated or external edge, sampling and driving edge, bit order, length, and drive or release | Multi-byte SPI in all four modes, with one chip-select assertion |
-| Timed serial burst | Integer or fractional bit period, initial phase, pin direction, and receive length | A buffered UART burst and a low-speed USB waveform generated by the same timing hardware |
-| Bounded buffer access | Start address, length, direction, and completion status | Transfer around the last buffer byte, early abort, and reset with pins released |
+| Clocked serial shift | Data and clock pin mapping, generated or external clock, sample edge, bit order, and length | Multi-byte SPI in all four modes |
+| Timed serial output | Integer bit period, output pin, bit order, and length | Raw serial output at the low-speed USB symbol rate |
+| Bounded buffer access | Start address, length, in-place clocked capture, and completion status | Transfer through byte 63, rejected overflow, and reset with pins released |
 
-Add register-indexed data addressing and a looping counter so uploaded programs can traverse buffers and packet tables. Preserve the existing direct pin instructions for fine-grained operations such as I²C START and STOP, turnaround, and exception handling. Test the new operations independently for edge timing, bit order, underrun or overflow, and reset during a burst before migrating a demo.
+External-clock transfers now use synchronized edges to shift and sample buffered data. The next datapath additions are timed receive and register-indexed data addressing so uploaded programs can traverse packet tables. Preserve the direct pin instructions for I²C START and STOP, turnaround, and exception handling.
 
 **Exit gate.** Run the migrated SPI demo and an SWD ID-read responder written after the new operations are defined. Use the same RTL for both and check SWD request and response parity and bidirectional turnaround. At the selected clock, measure instruction words per upload, sustained cycles per bit, buffer service, and post-route timing against the capacity baseline. The new operations should earn their area by handling multiple protocols without new protocol-specific RTL. [Arm SWD transaction example](https://developer.arm.com/-/media/Arm%20Developer%20Community/PDF/Low_Pin-Count_Debug_Interfaces_for_Multi-device_Systems.pdf#page=4)
 
@@ -57,4 +56,4 @@ Add register-indexed data addressing and a looping counter so uploaded programs 
 
 ## Release decision
 
-Use the newest revision that has passing UART, SPI, and I²C regressions, updated upload tools, GDS, and Tiny Tapeout precheck. Keep the previously hardened revision as the submission fallback while the capacity and datapath changes are evaluated. Plan a release decision one week before the January 18 AoE submission deadline so layout or verification problems leave time to use the fallback. [Competition deadline](https://blog.janestreet.com/protocol-emulator-asic-competition/#the-rules)
+Use the newest revision that has passing UART, SPI, and I²C regressions, updated upload tools, GDS, and Tiny Tapeout precheck. Keep the validated 60 MHz SRAM design available while the transfer datapath is evaluated. Plan a release decision one week before the January 18 AoE submission deadline. [Competition deadline](https://blog.janestreet.com/protocol-emulator-asic-competition/#the-rules)

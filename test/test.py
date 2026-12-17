@@ -9,11 +9,12 @@ from cocotb.triggers import ClockCycles, FallingEdge, Timer
 from cocotb.utils import get_sim_time
 
 from assembler import Assembler
+from burst_program import burst_transfer, configure_burst
 from i2c_program import address_ack, tmp117_id
 from ps2_program import CLOCK as PS2_CLOCK, DATA as PS2_DATA, ps2_keyboard
 from spi_program import (
-    CS_N, MATCH, MAX_PACKET_BYTES, MISO, MOSI, RECORD_BYTES, SCK,
-    spi_exchange, spi_packet,
+    CS_N, HALF_BIT_CLOCKS, MATCH, MAX_PACKET_BYTES, MISO, MOSI, RECORD_BYTES, SCK, SPI_HZ,
+    spi_burst_packet, spi_exchange, spi_packet,
 )
 from tmp117_program import read_scenario, tmp117_startup
 from usb_ls_combined_program import SHIFT_ONE as COMBINED_SHIFT_ONE, usb_ls_address_and_descriptor
@@ -40,14 +41,14 @@ from uart_program import (
 
 
 class LoaderHost:
-    def __init__(self, dut):
+    def __init__(self, dut, *, clock_ps=50_000):
         self.dut = dut
         self.request = 0
         dut.ena.value = 1
         dut.rst_n.value = 0
         dut.ui_in.value = 0
         dut.uio_in.value = 0
-        cocotb.start_soon(Clock(dut.clk, 50, unit="ns").start())
+        cocotb.start_soon(Clock(dut.clk, clock_ps, unit="ps").start())
 
     async def reset(self):
         await FallingEdge(self.dut.clk)
@@ -73,8 +74,8 @@ class LoaderHost:
                 return
         raise AssertionError(f"No ACK for nibble {nibble:X}")
 
-    async def start(self, program, *, data=()):
-        frame = upload_nibbles(program, data=data)
+    async def start(self, program, *, data=(), extended=False):
+        frame = upload_nibbles(program, data=data, extended=extended)
         for nibble in frame[:-1]:
             await self.send(nibble)
             assert int(self.dut.uio_oe.value) == 0
@@ -741,6 +742,202 @@ async def test_usb_low_speed_address_and_descriptor(dut):
         await reply("804b0000", ReceivedPacket("ACK"))
         assert int(dut.uio_out.value) & complete
         assert int(dut.uio_oe.value) & 3 == 0
+
+
+async def run_usb_descriptor_sequence(dut, *, set_configuration=False, get_configuration=False,
+                                      get_status=False, get_interface=False, set_interface=False,
+                                      get_interface_status=False, get_endpoint_status=False):
+    host = LoaderHost(dut)
+    complete = 1 << DESCRIPTOR_COMPLETE
+    get_interface_status = get_interface_status or get_endpoint_status
+    set_interface = set_interface or get_interface_status
+    get_interface = get_interface or set_interface
+    get_status = get_status or get_interface
+    get_configuration = get_configuration or get_status
+    set_configuration = set_configuration or get_configuration
+    program, preload = usb_ls_address_and_descriptor(
+        include_configuration=True, set_configuration=set_configuration, get_configuration=get_configuration,
+        get_status=get_status, get_interface=get_interface, set_interface=set_interface,
+        get_interface_status=get_interface_status, get_endpoint_status=get_endpoint_status,
+    )
+    assert 128 < len(program) <= 256 and len(preload) <= 64
+
+    cases = [(0, True), (-2000, True), (2000, True)]
+    if set_configuration:
+        cases.append((0, False))
+    for drift, valid_status_ack in cases:
+        await host.reset()
+        dut.uio_in.value = 1
+        await host.start(program, data=preload)
+        await ClockCycles(dut.clk, 20, rising=False)
+
+        async def send(packet, *, inactive_until_eop=0):
+            return await send_descriptor_host_packet(
+                dut, packet, drift_ppm=drift, inactive_until_eop=inactive_until_eop,
+            )
+
+        async def reply(packet, expected):
+            eop = await send(packet)
+            await check_usb_control_reply(dut, eop, expected, extra_feedback=1 << COMBINED_SHIFT_ONE)
+
+        async def read_status(request, *, final):
+            await send("802d71d8")
+            await ClockCycles(dut.clk, 15, rising=False)
+            await reply(request, ReceivedPacket("ACK"))
+            await reply("806971d8", ReceivedPacket("DATA1", b"\x00\x00"))
+            assert not int(dut.uio_out.value) & complete
+            await send("80d2")
+            await ClockCycles(dut.clk, 15, rising=False)
+            await send("80e171d8")
+            await ClockCycles(dut.clk, 15, rising=False)
+            await reply("804b0000", ReceivedPacket("ACK"))
+            assert bool(int(dut.uio_out.value) & complete) == final
+            assert int(dut.uio_oe.value) & 3 == 0
+
+        await send("802d0010")
+        await ClockCycles(dut.clk, 15, rising=False)
+        await reply("80c30005710000000000e015", ReceivedPacket("ACK"))
+        await reply("80690010", ReceivedPacket("DATA1"))
+        assert not int(dut.uio_out.value) & complete
+        await send("80d2")
+        await Timer(2, unit="ms")
+
+        descriptors = (
+            ("80c38006000100001200e0f4", ("1201000100000008", "1201000100000008", "1201")),
+            ("80c38006000200001200a4f4", ("0902120001010080", "010904000000ff02",
+                                          "0000" if get_interface_status else "1000")),
+        )
+        for index, (request, chunks) in enumerate(descriptors):
+            await send("802d71d8")
+            await ClockCycles(dut.clk, 15, rising=False)
+            await reply(request, ReceivedPacket("ACK"))
+            for pid, chunk in zip(("DATA1", "DATA0", "DATA1"), chunks):
+                await reply("806971d8", ReceivedPacket(pid, bytes.fromhex(chunk)))
+                await send("80d2")
+                # Packed writes trade more cycles between IN tokens for
+                # instruction space in the interface-status profile.
+                await ClockCycles(dut.clk, 56 if get_interface_status else 40, rising=False)
+                assert not int(dut.uio_out.value) & complete
+            await send("80e171d8")
+            await ClockCycles(dut.clk, 15, rising=False)
+            await reply("804b0000", ReceivedPacket("ACK"))
+            assert int(dut.uio_oe.value) & 3 == 0
+            done = index == len(descriptors) - 1 and not set_configuration
+            assert bool(int(dut.uio_out.value) & complete) == done
+            await ClockCycles(dut.clk, 40, rising=False)
+
+        if set_configuration:
+            await send("802d71d8")
+            await ClockCycles(dut.clk, 15, rising=False)
+            await reply("80c300090100000000002725", ReceivedPacket("ACK"))
+            assert not int(dut.uio_out.value) & complete
+            await reply("806971d8", ReceivedPacket("DATA1", b""))
+            assert not int(dut.uio_out.value) & complete
+            await send("80d2" if valid_status_ack else "80d3", inactive_until_eop=complete)
+            await ClockCycles(dut.clk, 15, rising=False)
+            assert bool(int(dut.uio_out.value) & complete) == (valid_status_ack and not get_configuration)
+            assert int(dut.uio_oe.value) & 3 == 0
+
+        if get_configuration:
+            await send("802d71d8")
+            await ClockCycles(dut.clk, 15, rising=False)
+            if not valid_status_ack:
+                await send("80c380080000000001003fc4")
+                for _ in range(120):
+                    await FallingEdge(dut.clk)
+                    assert int(dut.uio_oe.value) & 3 == 0
+                assert not int(dut.uio_out.value) & complete
+                continue
+            await reply("80c380080000000001003fc4", ReceivedPacket("ACK"))
+            await reply("806971d8", ReceivedPacket("DATA1", b"\x01"))
+            assert not int(dut.uio_out.value) & complete
+            await send("80d2")
+            await ClockCycles(dut.clk, 15, rising=False)
+            await send("80e171d8")
+            await ClockCycles(dut.clk, 15, rising=False)
+            await reply("804b0000", ReceivedPacket("ACK"))
+            assert bool(int(dut.uio_out.value) & complete) == (not get_status)
+            assert int(dut.uio_oe.value) & 3 == 0
+
+        if get_status:
+            await read_status("80c38000000000000200b6f4", final=not get_interface)
+
+        if get_interface:
+            async def read_interface(*, final):
+                await send("802d71d8")
+                await ClockCycles(dut.clk, 15, rising=False)
+                await reply("80c3810a000000000100ddc8", ReceivedPacket("ACK"))
+                await reply("806971d8", ReceivedPacket("DATA1", b"\x00"))
+                assert not int(dut.uio_out.value) & complete
+                await send("80d2")
+                await ClockCycles(dut.clk, 15, rising=False)
+                await send("80e171d8")
+                await ClockCycles(dut.clk, 15, rising=False)
+                await reply("804b0000", ReceivedPacket("ACK"))
+                assert bool(int(dut.uio_out.value) & complete) == final
+                assert int(dut.uio_oe.value) & 3 == 0
+
+            await read_interface(final=not set_interface)
+        if set_interface:
+            # Give the sequencer time to replace the spent SETUP template
+            # between independent control transfers.
+            await ClockCycles(dut.clk, 8, rising=False)
+            await send("802d71d8")
+            await ClockCycles(dut.clk, 15, rising=False)
+            await reply("80c3010b000000000000c4f8", ReceivedPacket("ACK"))
+            await reply("806971d8", ReceivedPacket("DATA1", b""))
+            await send("80d2", inactive_until_eop=complete)
+            await ClockCycles(dut.clk, 15, rising=False)
+            assert not int(dut.uio_out.value) & complete
+            assert int(dut.uio_oe.value) & 3 == 0
+            await read_interface(final=not get_interface_status)
+
+        if get_interface_status:
+            await ClockCycles(dut.clk, 8, rising=False)
+            await read_status("80c381000000000002007738", final=not get_endpoint_status)
+
+        if get_endpoint_status:
+            await read_status("80c38200000000000200372d", final=True)
+
+
+@cocotb.test()
+async def test_usb_low_speed_address_and_both_descriptors(dut):
+    await run_usb_descriptor_sequence(dut)
+
+
+@cocotb.test()
+async def test_usb_low_speed_set_configuration(dut):
+    await run_usb_descriptor_sequence(dut, set_configuration=True)
+
+
+@cocotb.test()
+async def test_usb_low_speed_get_configuration(dut):
+    await run_usb_descriptor_sequence(dut, get_configuration=True)
+
+
+@cocotb.test()
+async def test_usb_low_speed_get_status(dut):
+    await run_usb_descriptor_sequence(dut, get_status=True)
+
+
+@cocotb.test()
+async def test_usb_low_speed_get_interface(dut):
+    await run_usb_descriptor_sequence(dut, get_interface=True)
+
+
+@cocotb.test()
+async def test_usb_low_speed_set_interface(dut):
+    await run_usb_descriptor_sequence(dut, set_interface=True)
+
+
+@cocotb.test()
+async def test_usb_low_speed_get_interface_status(dut):
+    await run_usb_descriptor_sequence(dut, get_interface_status=True)
+
+
+@cocotb.test()
+async def test_usb_low_speed_get_endpoint_status(dut):
+    await run_usb_descriptor_sequence(dut, get_endpoint_status=True)
 
 
 @cocotb.test()
@@ -1451,17 +1648,20 @@ async def test_spi_mode0_exchange(dut):
             raise AssertionError("SPI firmware did not finish the exchange")
 
 
-async def run_spi_peripheral(dut, mode, reply):
+async def run_spi_peripheral(dut, mode, reply, *, half_bit=HALF_BIT_CLOCKS, half_period_ps=None,
+                             continuous=False, lsb_first=False):
     """Drive MISO on the shift edge and capture MOSI on the sample edge."""
     idle, sample_level = [(0, 1), (0, 0), (1, 0), (1, 1)][mode]
-    bits = [(byte >> bit) & 1 for byte in reply for bit in range(7, -1, -1)]
+    bit_order = range(8) if lsb_first else range(7, -1, -1)
+    bits = [(byte >> bit) & 1 for byte in reply for bit in bit_order]
     received = []
     previous_sck = idle
     selected_at = last_edge = None
+    last_edge_ps = None
     deselected = False
     edge_count = 0
 
-    for tick in range(2000 * len(reply) + 300):
+    for tick in range(20 * half_bit * len(reply) + 3 * half_bit):
         await FallingEdge(dut.clk)
         enables, levels = int(dut.uio_oe.value), int(dut.uio_out.value)
         assert enables & (1 << MISO) == 0
@@ -1476,14 +1676,18 @@ async def run_spi_peripheral(dut, mode, reply):
                 if sample_level != idle:  # CPHA=0 needs the first MISO bit before the first edge.
                     dut.uio_in.value = bits[0] << MISO
             if sck != previous_sck:
+                edge_ps = int(get_sim_time(unit="ps"))
                 edge_count += 1
                 if last_edge is None:
-                    assert tick - selected_at >= 100
-                elif sck != idle and len(received) and len(received) % 8 == 0:
-                    assert tick - last_edge >= 100  # Byte bookkeeping can extend idle.
+                    assert tick - selected_at >= half_bit
+                elif not continuous and sck != idle and len(received) and len(received) % 8 == 0:
+                    assert tick - last_edge >= half_bit  # Byte bookkeeping can extend idle.
                 else:
-                    assert tick - last_edge == 100
+                    assert tick - last_edge == half_bit
+                    if half_period_ps is not None:
+                        assert abs(edge_ps - last_edge_ps - half_period_ps) <= half_period_ps // 10_000
                 last_edge = tick
+                last_edge_ps = edge_ps
                 if sck == sample_level:
                     assert enables & (1 << MOSI)
                     received.append((levels >> MOSI) & 1)
@@ -1498,7 +1702,7 @@ async def run_spi_peripheral(dut, mode, reply):
         previous_sck = sck
         if enables & (1 << MATCH):
             assert deselected and not active
-            sent = bytes(sum(bit << (7 - index) for index, bit in enumerate(received[start:start + 8]))
+            sent = bytes(sum(bit << shift for bit, shift in zip(received[start:start + 8], bit_order))
                          for start in range(0, len(received), 8))
             return sent, bool(levels & (1 << MATCH))
 
@@ -1514,6 +1718,174 @@ async def test_spi_buffered_modes(dut):
         program, data = spi_packet(tx, reply, mode=mode)
         await host.start(program, data=data)
         assert await run_spi_peripheral(dut, mode, reply) == (tx, True)
+
+
+@cocotb.test()
+async def test_spi_buffered_60mhz(dut):
+    # The testbench has 1 ps resolution and a clock uses equal half cycles.
+    host = LoaderHost(dut, clock_ps=16_666)
+    tx, reply = b"\x96\x00\xA7", b"\x35\xFF\xC2"
+    half_bit = 60_000_000 // (2 * SPI_HZ)
+    for mode in range(4):
+        await host.reset()
+        program, data = spi_packet(tx, reply, mode=mode, core_mhz=60)
+        await host.start(program, data=data)
+        assert await run_spi_peripheral(
+            dut, mode, reply, half_bit=half_bit, half_period_ps=1_000_000_000_000 // (2 * SPI_HZ),
+        ) == (tx, True)
+
+
+@cocotb.test()
+async def test_hardware_spi_burst_60mhz(dut):
+    host = LoaderHost(dut, clock_ps=16_666)
+    tx, expected = b"\x96\x00\xA7", b"\x35\xFF\xC2"
+    cases = [(mode, lsb_first, expected) for mode in range(4) for lsb_first in (False, True)]
+    cases.append((3, True, expected[:-1] + b"\xC3"))
+    for mode, lsb_first, reply in cases:
+        await host.reset()
+        program, data = spi_burst_packet(tx, expected, mode=mode, bus_hz=2_500_000,
+                                         start=61, lsb_first=lsb_first)
+        await host.start(program, data=data, extended=True)
+        assert await run_spi_peripheral(
+            dut, mode, reply, half_bit=12, half_period_ps=200_000,
+            continuous=True, lsb_first=lsb_first,
+        ) == (tx, reply == expected)
+
+
+@cocotb.test()
+async def test_hardware_external_clock_burst(dut):
+    host = LoaderHost(dut, clock_ps=16_666)
+    clock, tx_pin, rx_pin, done = (1 << pin for pin in (6, 2, 4, 7))
+    tx, reply = b"\x96\x01", b"\x35\xA2"
+
+    for mode in range(4):
+        for lsb_first in (False, True):
+            idle, phase = mode >> 1, mode & 1
+            order = range(8) if lsb_first else range(7, -1, -1)
+            sent_bits = [(byte >> bit) & 1 for byte in tx for bit in order]
+            reply_bits = [(byte >> bit) & 1 for byte in reply for bit in order]
+            program = Assembler()
+            program.emit(data_seek(62), *configure_burst(
+                None, clock=6, tx=2, rx=4, idle_high=bool(idle),
+                sample_trailing=bool(phase), lsb_first=lsb_first),
+                burst_transfer(2, external_clock=True))
+            program.target(branch_eq, "readback", 0)
+            program.emit(HALT)
+            program.label("readback")
+            for index, byte in enumerate(reply):
+                program.emit(data_read())
+                program.target(branch_eq, f"received_{index}", byte)
+                program.emit(HALT)
+                program.label(f"received_{index}")
+            program.emit(drive(1, 1, pin=7), HALT)
+
+            await host.reset()
+            dut.uio_in.value = idle * clock
+            await host.start(program.assemble(), data=bytes(62) + tx, extended=True)
+            await ClockCycles(dut.clk, 12, rising=False)
+            assert int(dut.uio_oe.value) == tx_pin
+
+            for index, (sent, received) in enumerate(zip(sent_bits, reply_bits)):
+                dut.uio_in.value = idle * clock | received * rx_pin
+                await ClockCycles(dut.clk, 3, rising=False)
+                for half in (0, 1):
+                    if half == phase:
+                        assert bool(int(dut.uio_out.value) & tx_pin) == sent
+                    # Offset the external edge from the core clock with RX stable.
+                    await Timer(3, unit="ns")
+                    dut.uio_in.value = (idle ^ (half == 0)) * clock | received * rx_pin
+                    await ClockCycles(dut.clk, 6 + index % 5, rising=False)
+                    if index != len(sent_bits) - 1 or half == 0:
+                        assert int(dut.uio_oe.value) == tx_pin
+                if index == 7:
+                    held = int(dut.uio_out.value)
+                    await ClockCycles(dut.clk, 100, rising=False)
+                    assert int(dut.uio_oe.value) == tx_pin
+                    assert int(dut.uio_out.value) == held
+
+            await ClockCycles(dut.clk, 20, rising=False)
+            assert int(dut.uio_oe.value) == done
+            assert int(dut.uio_out.value) == done, "External burst RX data did not match"
+
+    await host.reset()
+    dut.uio_in.value = clock
+    await host.start([
+        *configure_burst(None, clock=6, tx=2, rx=4, idle_high=True),
+        burst_transfer(1, external_clock=True), drive(1, 1, pin=7), HALT,
+    ], data=b"\x80", extended=True)
+    await ClockCycles(dut.clk, 10, rising=False)
+    dut.uio_in.value = 0
+    await ClockCycles(dut.clk, 6, rising=False)
+    await host.reset()
+    dut.uio_in.value = clock
+    await ClockCycles(dut.clk, 12, rising=False)
+    assert int(dut.uio_oe.value) == 0
+
+
+@cocotb.test()
+async def test_hardware_timed_serial_burst_60mhz(dut):
+    host = LoaderHost(dut, clock_ps=16_666)
+    pin = 6
+    mask = 1 << pin
+    data = b"\x52\xA6"
+    period = 40
+    program = [drive(1, 8, pin), *configure_burst(period, tx=pin),
+               burst_transfer(len(data), timed_tx=True), HALT]
+
+    async def start_burst():
+        await host.reset()
+        await host.start(program, data=data, extended=True)
+        seen_idle = False
+        for _ in range(32):
+            await FallingEdge(dut.clk)
+            enables = int(dut.uio_oe.value)
+            assert enables in (0, mask)
+            if enables:
+                if int(dut.uio_out.value) & mask:
+                    seen_idle = True
+                elif seen_idle:
+                    return
+        raise AssertionError("Timed serial burst never started")
+
+    await start_burst()
+    for byte in data:
+        for index in range(7, -1, -1):
+            started_ps = int(get_sim_time(unit="ps"))
+            expected = (byte >> index) & 1
+            for _ in range(period):
+                assert int(dut.uio_oe.value) == mask
+                assert int(bool(int(dut.uio_out.value) & mask)) == expected
+                await FallingEdge(dut.clk)
+            assert abs(int(get_sim_time(unit="ps")) - started_ps - 666_667) < 40
+    assert int(dut.uio_out.value) & mask, "Timed output did not restore the software idle"
+
+    await start_burst()
+    await ClockCycles(dut.clk, period + 4, rising=False)
+    await host.reset()
+    await ClockCycles(dut.clk, 2 * period, rising=False)
+    assert int(dut.uio_oe.value) == 0, "Burst resumed after reset"
+
+
+@cocotb.test()
+async def test_hardware_burst_rejects_invalid_request(dut):
+    host = LoaderHost(dut)
+    for address, period, config in (
+        (63, 8, {"clock": 1, "tx": 2, "rx": 3}),  # Two bytes would wrap.
+        (0, 8, {"clock": 1, "tx": 2, "rx": 2}),   # Conflicting pin assignments.
+        (0, 3, {"clock": 1, "tx": 2, "rx": 3}),   # Too short for synchronized RX.
+    ):
+        program = Assembler()
+        program.emit(data_seek(address), *configure_burst(period, **config), burst_transfer(2))
+        program.target(branch_eq, "reported_fault", 1)
+        program.emit(HALT)
+        program.label("reported_fault")
+        program.emit(drive(1, 1, pin=5), HALT)
+        await host.reset()
+        await host.start(program.assemble(), data=b"\xFF\x00", extended=True)
+        for _ in range(24):
+            await FallingEdge(dut.clk)
+            assert int(dut.uio_oe.value) in (0, 1 << 5)
+        assert int(dut.uio_out.value) == 1 << 5, "Burst did not report the fault"
 
 
 @cocotb.test()

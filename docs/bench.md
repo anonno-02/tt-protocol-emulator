@@ -17,6 +17,7 @@ python test/tmp117_program.py > tmp117_startup.nibbles
 python test/tmp117_program.py --scenario examples/fan_cycle.toml > fan.nibbles
 python test/spi_program.py 0x96 0x35 > spi.nibbles
 python test/spi_program.py 0x96,0xA7 0x35,0xC2 --mode 3 > spi_packet.nibbles
+python test/spi_program.py 0x96,0x00,0xA7 0x35,0xFF,0xC2 --mode 3 --core-mhz 60 --hardware-burst > spi_burst.nibbles
 python test/ps2_program.py 0x1C 0xF0 0x1C > ps2.nibbles
 ```
 
@@ -90,7 +91,9 @@ After loading the fan image, run or reset the [Arduino sketch](../examples/tmp11
 
 ### SPI
 
-The controller sends bytes MSB-first at 100 kHz within each byte. The buffered program accepts equal-length transmit and expected-reply lists of up to ten bytes. It holds chip select through the full exchange and keeps SCK at the mode's idle level during inter-byte bookkeeping. After deselect, the match output is high when every reply byte matched. Each buffer record contains the transmit byte, expected reply, and captured reply, in that order.
+The hardware-burst example requires the revised transfer datapath and a 60 MHz core clock. It uses 23 instruction slots for three bytes and runs at 100 kHz with the command above. The pin mapping and chip-select wiring match the software exchange. The program compares the captured reply after it releases chip select.
+
+The software SPI program sends bytes MSB-first at 100 kHz within each byte. It accepts equal-length transmit and expected-reply lists of up to ten bytes, holds chip select through the exchange, and keeps SCK at the mode's idle level during inter-byte bookkeeping. After deselect, the match output is high when every reply byte matched. Each buffer record contains the transmit byte, expected reply, and captured reply, in that order.
 
 | Mode | Idle clock | Sampling edge |
 | --- | --- | --- |

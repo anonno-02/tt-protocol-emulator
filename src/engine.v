@@ -11,10 +11,10 @@ module vicarius_engine (
     input  wire        extended,
     input  wire        run,
     input  wire [7:0]  pin_in,
-    output reg  [7:0]  pin_out,
-    output reg  [7:0]  pin_oe
+    output wire [7:0]  pin_out,
+    output wire [7:0]  pin_oe
 );
-    reg [23:0] program_memory [0:255];
+    reg [7:0] software_pin_out, software_pin_oe;
     reg [7:0] data_memory [0:63];
     reg [63:0] data_valid;
     reg [6:0] data_length;
@@ -35,7 +35,7 @@ module vicarius_engine (
     reg [15:0] timer_deadline;
     reg        elapsed_match;
 
-    wire [23:0] instruction = program_memory[pc[7:0]];
+    wire [23:0] instruction;
     wire [15:0] duration = instruction[15:0];
     wire [3:0] opcode = instruction[23:20];
     wire [2:0] pin = instruction[19:17];
@@ -88,9 +88,14 @@ module vicarius_engine (
     wire data_in_bounds = !data_ptr[6] && (extended || !data_ptr[5]);
     wire data_write = running && clocks_left == 16'd0 && pc < program_length &&
                       data_transfer && instruction[0] && data_in_bounds;
-    wire buffer_write_en = rst_n && (preload_en || data_write);
-    wire [5:0] buffer_write_addr = preload_en ? preload_addr : data_ptr[5:0];
-    wire [7:0] buffer_write_byte = preload_en ? preload_data : shift_byte;
+    wire burst_store;
+    wire [5:0] burst_read_addr, burst_write_addr;
+    wire [7:0] burst_data;
+    wire buffer_write_en = rst_n && (preload_en || data_write || burst_store);
+    wire [5:0] buffer_write_addr = preload_en ? preload_addr :
+                                   burst_store ? burst_write_addr : data_ptr[5:0];
+    wire [7:0] buffer_write_byte = preload_en ? preload_data : burst_store ? burst_data : shift_byte;
+    wire [7:0] buffer_read_byte = data_valid[burst_read_addr] ? data_memory[burst_read_addr] : 8'd0;
     wire jump = opcode == 4'hA && instruction[19:8] == 12'd0 && (extended || !instruction[7]) && target_valid;
     wire call = opcode == 4'hA && instruction[19:8] == 12'h800 && (extended || !instruction[7]) && target_valid && !return_valid;
     wire ret = instruction == 24'hA40000 && return_valid && return_pc < program_length;
@@ -139,11 +144,96 @@ module vicarius_engine (
         end
     end
 
-    // Only a complete uploaded program can start, so memory needs no reset.
+    wire conditional_branch = branch_pin || branch_byte || branch_eq || branch_timer ||
+                              branch_pins || branch_bit || branch_elapsed || branch_scratch ||
+                              branch_data_end;
+    wire timed_instruction = (drive || open_drain || wait_clocks) && duration != 16'd0;
+    wire edge_ready = pin_edge && (!instruction[1] || other_pin == instruction[0]);
+    wire shift_done = pin_edge && bit_index == instruction[2:0];
+    wire shift = shift_in || shift_out;
+    wire burst_set_period = extended && instruction[23:12] == 12'h8F0;
+    wire burst_set_pins = extended && instruction[23:12] == 12'h8F1;
+    wire burst_request = extended && instruction[23:8] == {12'h8F2, 4'd0};
+    wire timed_tx = instruction[6];
+    wire external_clock = instruction[7];
+    reg [11:0] burst_period, burst_pins;
+    reg burst_pins_set;
+    wire [2:0] burst_clock_pin = burst_pins[11:9];
+    wire [2:0] burst_tx_pin = burst_pins[8:6];
+    wire [2:0] burst_rx_pin = burst_pins[5:3];
+    wire burst_active, burst_done;
+    wire burst_start_check = running && clocks_left == 16'd0 && pc < program_length &&
+                             burst_request && !burst_active;
+    wire burst_valid = burst_pins_set &&
+                       {1'b0, data_ptr} + {2'b0, instruction[5:0]} < 8'd64 &&
+                       (timed_tx ? !external_clock && burst_period >= 12'd2 :
+                         ((external_clock || burst_period >= 12'd4) && burst_tx_pin != burst_rx_pin &&
+                          burst_clock_pin != burst_tx_pin && burst_clock_pin != burst_rx_pin));
+    wire burst_fault = burst_start_check && !burst_valid;
+    wire [7:0] burst_pin_mask, burst_pin_levels, burst_pin_enables;
+    wire [7:0] owned_pins = burst_active ? burst_pin_mask : 8'd0;
+    assign pin_out = (software_pin_out & ~owned_pins) | (burst_pin_levels & owned_pins);
+    assign pin_oe = (software_pin_oe & ~owned_pins) | (burst_pin_enables & owned_pins);
+
+    vicarius_burst burst (
+        .clk(clk), .clear(!rst_n || run), .start(burst_start_check && burst_valid),
+        .timed_tx(timed_tx), .external_clock(external_clock), .period(burst_period),
+        .clock_pin(burst_clock_pin), .tx_pin(burst_tx_pin), .rx_pin(burst_rx_pin),
+        .idle_high(burst_pins[2]), .sample_trailing(burst_pins[1]), .lsb_first(burst_pins[0]),
+        .first_addr(data_ptr[5:0]), .length_minus_one(instruction[5:0]),
+        .pad_in(pin_sync), .previous_pad_in(pin_previous),
+        .data_in(buffer_read_byte), .active(burst_active),
+        .done(burst_done), .read_addr(burst_read_addr), .store_byte(burst_store),
+        .write_addr(burst_write_addr), .data_out(burst_data), .pin_mask(burst_pin_mask),
+        .pin_levels(burst_pin_levels), .pin_enables(burst_pin_enables)
+    );
+
+    wire advance = conditional_branch || scratch_access || start_timer || compare_elapsed ||
+                   load_byte || load_pair || data_seek || data_transfer || sample_in ||
+                   set_pins || timed_instruction || (wait_edge && edge_ready) || (shift && shift_done) ||
+                   burst_set_period || burst_set_pins || burst_done || burst_fault;
+    reg [8:0] next_pc;
+    always @* begin
+        next_pc = pc;
+        if (!rst_n || run)
+            next_pc = 9'd0;
+        else if (running && clocks_left == 16'd0 && pc < program_length) begin
+            if ((conditional_branch && branch_taken) || jump || call)
+                next_pc = branch_target;
+            else if (ret)
+                next_pc = return_pc;
+            else if (advance)
+                next_pc = pc + 9'd1;
+        end
+    end
+
+    // A synchronous SRAM reads the next execution address on the same edge
+    // that updates the PC. Stalls reread the current word.
+`ifdef VICARIUS_INSTRUCTION_SRAM
+    wire fetch = run || (running && next_pc < program_length);
+    wire [31:0] sram_word;
+    RM_IHPSG13_1P_256x32_c2_bm_bist imem (
+        .A_CLK(clk), .A_MEN(rst_n && (write_en || fetch)),
+        .A_WEN(write_en), .A_REN(!write_en),
+        .A_ADDR(write_en ? write_addr : next_pc[7:0]),
+        .A_DIN({8'd0, write_data}), .A_DLY(1'b1), .A_DOUT(sram_word), .A_BM(32'hffffffff),
+        .A_BIST_CLK(1'b0), .A_BIST_EN(1'b0), .A_BIST_MEN(1'b0),
+        .A_BIST_WEN(1'b0), .A_BIST_REN(1'b0), .A_BIST_ADDR(8'd0),
+        .A_BIST_DIN(32'd0), .A_BIST_BM(32'd0)
+    );
+    assign instruction = sram_word[23:0];
+    wire _unused_sram = &{1'b0, sram_word[31:24]};
+`else
+    reg [23:0] program_memory [0:255];
+    assign instruction = program_memory[pc[7:0]];
     always @(posedge clk) begin
         if (write_en)
             program_memory[write_addr] <= write_data;
     end
+`endif
+
+    always @(posedge clk)
+        pc <= next_pc;
 
     // Clear the validity bits on reset so uninitialized memory reads as zero.
     always @(posedge clk) begin
@@ -164,10 +254,9 @@ module vicarius_engine (
 
     always @(posedge clk) begin
         if (!rst_n) begin
-            pin_out     <= 8'd0;
-            pin_oe      <= 8'd0;
+            software_pin_out <= 8'd0;
+            software_pin_oe  <= 8'd0;
             running     <= 1'b0;
-            pc          <= 9'd0;
             clocks_left <= 16'd0;
             shift_byte  <= 8'd0;
             data_ptr    <= 7'd0;
@@ -175,81 +264,73 @@ module vicarius_engine (
             return_pc   <= 9'd0;
             return_valid <= 1'b0;
             elapsed_match <= 1'b0;
+            burst_period   <= 12'd0;
+            burst_pins     <= 12'd0;
+            burst_pins_set <= 1'b0;
             for (scratch_index = 0; scratch_index < 8; scratch_index = scratch_index + 1)
                 scratch[scratch_index] <= 8'd0;
         end else if (run) begin
             running     <= 1'b1;
-            pc          <= 9'd0;
             clocks_left <= 16'd0;
             shift_byte  <= 8'd0;
             data_ptr    <= 7'd0;
             bit_index   <= 3'd0;
             return_valid <= 1'b0;
             elapsed_match <= 1'b0;
+            burst_period   <= 12'd0;
+            burst_pins_set <= 1'b0;
         end else if (running) begin
             if (clocks_left != 16'd0) begin
                 clocks_left <= clocks_left - 16'd1;
             end else if (pc >= program_length) begin
                 running <= 1'b0;
-            end else if (branch_pin || branch_byte || branch_eq || branch_timer ||
-                         branch_pins || branch_bit || branch_elapsed || branch_scratch ||
-                         branch_data_end) begin
-                pc <= branch_taken ? branch_target : pc + 9'd1;
-            end else if (jump || call) begin
+            end else if (conditional_branch || jump || call || ret || wait_edge) begin
                 if (call) begin
                     return_pc <= pc + 9'd1;
                     return_valid <= 1'b1;
-                end
-                pc <= branch_target;
-            end else if (ret) begin
-                pc <= return_pc;
-                return_valid <= 1'b0;
+                end else if (ret)
+                    return_valid <= 1'b0;
             end else if (scratch_access) begin
                 if (instruction[3])
                     scratch[instruction[2:0]] <= shift_byte;
                 else
                     shift_byte <= scratch[instruction[2:0]];
-                pc <= pc + 9'd1;
             end else if (start_timer) begin
                 elapsed_match <= 1'b0;
-                pc <= pc + 9'd1;
             end else if (compare_elapsed) begin
                 elapsed_match <= elapsed_ticks >= instruction[19:0];
-                pc <= pc + 9'd1;
-            end else if (wait_edge) begin
-                if (pin_edge && (!instruction[1] || other_pin == instruction[0]))
-                    pc <= pc + 9'd1;
             end else if (load_byte) begin
                 shift_byte <= instruction[7:0];
-                pc         <= pc + 9'd1;
             end else if (load_pair) begin
                 scratch[pair_base]        <= instruction[15:8];
                 scratch[pair_base + 3'd1] <= instruction[7:0];
-                pc                       <= pc + 9'd1;
             end else if (data_seek) begin
                 data_ptr <= {1'b0, instruction[5:0]};
-                pc       <= pc + 9'd1;
             end else if (data_transfer) begin
                 if (!instruction[0])
-                    shift_byte <= data_in_bounds && data_valid[data_ptr[5:0]] ?
-                                  data_memory[data_ptr[5:0]] : 8'd0;
+                    shift_byte <= data_in_bounds ? buffer_read_byte : 8'd0;
                 if (data_in_bounds)
                     data_ptr <= data_ptr + 7'd1;
-                pc <= pc + 9'd1;
+            end else if (burst_set_period) begin
+                burst_period <= instruction[11:0];
+            end else if (burst_set_pins) begin
+                burst_pins     <= instruction[11:0];
+                burst_pins_set <= 1'b1;
+            end else if (burst_request) begin
+                if (burst_done || burst_fault)
+                    shift_byte <= {7'd0, burst_fault};
             end else if (sample_in) begin
                 shift_byte <= {shift_byte[6:0], selected_input};
-                pc         <= pc + 9'd1;
             end else if (shift_in || shift_out) begin
                 if (pin_edge) begin
                     shift_byte <= shift_lsb_first ? {shift_input_bit, shift_byte[7:1]} :
                                                     {shift_byte[6:0], shift_input_bit};
                     if (shift_out) begin
-                        pin_out[shift_data_pin] <= 1'b0;
-                        pin_oe[shift_data_pin]  <= !shift_output_bit;
+                        software_pin_out[shift_data_pin] <= 1'b0;
+                        software_pin_oe[shift_data_pin]  <= !shift_output_bit;
                     end
                     if (bit_index == instruction[2:0]) begin
                         bit_index <= 3'd0;
-                        pc        <= pc + 9'd1;
                     end else begin
                         bit_index <= bit_index + 3'd1;
                     end
@@ -258,19 +339,17 @@ module vicarius_engine (
                 // Per pin: 00 keeps state, 01 releases, 10 drives low, 11 drives high.
                 for (pin_index = 0; pin_index < 8; pin_index = pin_index + 1) begin
                     if (instruction[2 * pin_index +: 2] != 2'b00) begin
-                        pin_oe[pin_index] <= instruction[2 * pin_index + 1];
-                        pin_out[pin_index] <= &instruction[2 * pin_index +: 2];
+                        software_pin_oe[pin_index] <= instruction[2 * pin_index + 1];
+                        software_pin_out[pin_index] <= &instruction[2 * pin_index +: 2];
                     end
                 end
-                pc <= pc + 9'd1;
-            end else if ((drive || open_drain || wait_clocks) && duration != 16'd0) begin
+            end else if (timed_instruction) begin
                 if (!wait_clocks) begin
-                    pin_out[pin] <= drive && level;
-                    pin_oe[pin]  <= drive || level;
+                    software_pin_out[pin] <= drive && level;
+                    software_pin_oe[pin]  <= drive || level;
                 end
                 // The execution edge starts the first clock of the hold.
                 clocks_left <= duration - 16'd1;
-                pc          <= pc + 9'd1;
             end else begin
                 // HALT (word zero) and invalid instructions stop execution.
                 running <= 1'b0;
