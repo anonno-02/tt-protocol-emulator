@@ -23,8 +23,9 @@ Run the repository's cocotb suite with Icarus Verilog. The testbench uploads pro
 | SPI | Up to ten bytes under one chip select in modes 0–3. The match output reports whether the entire reply matched. |
 | SWD | At a 60 MHz core clock and 1 MHz SWCLK, checks request parity and returns the 32-bit IDCODE with even parity. |
 | PS/2 | Keyboard-to-host scan-code frames with odd parity and checked setup and hold timing. |
-| Low-speed USB | At 60 MHz, the buffered upload performs SET_ADDRESS and reads both 18-byte descriptors at the assigned address. The 20 MHz scripted demo also covers configuration, interface, and GET_STATUS requests. |
+| Low-speed USB | At 60 MHz, one buffered upload supports SET_ADDRESS, both 18-byte descriptors, configuration and interface requests, GET_STATUS, tested retransmissions and idle bus reset. |
+| Ethernet Manchester TX/RX | At 60 MHz, a reusable 256-word responder on `uio[0]` handles complete 64-byte frames at 10 Mbit/s, filters an uploaded local MAC, accepts arbitrary source MACs, validates the received FCS, exchanges addresses and generates a fresh reply FCS. |
 
 For a board demonstration, generate a program, connect the analyzer or controller, and upload the frame with the MicroPython loader. The board procedure awaits physical bench verification.
 
-[Verification and reproduction commands](https://github.com/anonno-02/tt-protocol-emulator/tree/main/test) · [Demo-board wiring and upload steps](https://github.com/anonno-02/tt-protocol-emulator/blob/main/docs/bench.md) · [USB simulation guide](https://github.com/anonno-02/tt-protocol-emulator/blob/main/docs/usb.md)
+[Verification and reproduction commands](https://github.com/anonno-02/tt-protocol-emulator/tree/main/test) · [Demo-board wiring and upload steps](https://github.com/anonno-02/tt-protocol-emulator/blob/main/docs/bench.md) · [USB simulation guide](https://github.com/anonno-02/tt-protocol-emulator/blob/main/docs/usb.md) · [Ethernet simulation guide](https://github.com/anonno-02/tt-protocol-emulator/blob/main/docs/ethernet.md)

@@ -4,9 +4,15 @@
 
 ## Current baseline
 
-The frozen RTL supports the 60 MHz buffered upload for SET_ADDRESS and both 18-byte descriptors. It also runs the 20 MHz scripted upload through the configuration and interface requests and the device, interface, and endpoint GET_STATUS variants. The scripted image uses all 256 instructions and 64 data bytes. [ISA](isa.md) · [USB programs and budgets](usb.md#generate-an-upload-file)
+| Current firmware | Instruction words | Data bytes |
+| --- | ---: | ---: |
+| [Reusable low-speed USB endpoint-zero responder](usb.md#reusable-endpoint-zero-control-responder) | 256 | 60 |
+| [10 Mbit/s Ethernet configurable MAC responder](ethernet.md#ethernet-configurable-mac-responder) | 256 | 64 |
+| [20 MHz scripted USB compatibility sequence](usb.md#generate-an-upload-file) | 256 | 64 |
 
-The 60 MHz SRAM build of `9b23dc76` passed Tiny Tapeout precheck. Across the three corners, the worst post-route setup and hold slack were +0.4200 ns and +0.1121 ns, and the maximum-slew violation count was zero. The local regression passed 65 RTL tests per instruction-memory variant. [Frozen build and corner results](../test/README.md#framed-buffered-rtl-freeze-at-60-mhz)
+All three run on the same frozen RTL. [ISA](isa.md)
+
+The 60 MHz SRAM build of `9b23dc76` passed Tiny Tapeout precheck. Across the three corners, the worst post-route setup and hold slack were +0.4200 ns and +0.1121 ns, and the maximum-slew violation count was zero. The local regression passed 87 RTL tests per instruction-memory variant. [Frozen build and corner results](../test/README.md#framed-buffered-rtl-freeze-at-60-mhz)
 
 Jane Street asks for post-fabrication programmability. UART, SPI, and I²C are the starting point. Low-speed USB and 10 Mbit/s Ethernet are stretch targets. The design must fit the IHP CMOS5L 8×4 shuttle allocation and pass the Tiny Tapeout flow. [Competition rules and FAQ](https://blog.janestreet.com/protocol-emulator-asic-competition/) · [Tiny Tapeout constraints](https://tinytapeout.com/competitions/jane-street-tt-protocol-emulator/)
 
@@ -50,9 +56,9 @@ The SWD IDCODE responder uses the same RTL as the SPI demo. Its 20-word upload u
 
 ## 3. Grow capability with measured protocol milestones
 
-**Low-speed USB.** The buffered datapath handles NRZI, bit stuffing, CRC5 and CRC16, RX clock recovery, and SYNC/PID and EOP framing. At 60 MHz, a 254-word upload sets the address after the host's valid status ACK and serves both full 18-byte descriptors using 62 buffer bytes. The measured response turnaround is 1.82–2.20 µs. The uploaded program owns address, descriptor selection, DATA toggles, and retry policy. The framed buffered RTL is frozen at the 60 MHz SRAM checkpoint. [Buffered SET_ADDRESS and both descriptors](usb.md#framed-set_address-and-both-descriptors) · [RTL freeze](../test/README.md#framed-buffered-rtl-freeze-at-60-mhz)
+**Low-speed USB.** The buffered datapath handles NRZI, bit stuffing, CRC5 and CRC16, RX clock recovery, and SYNC/PID and EOP framing. A 256-word control responder uses 60 buffer bytes and supports repeated standard endpoint-zero requests, including variable-length descriptor reads, configuration, interface, and GET_STATUS. It handles the tested retransmissions and idle bus reset. The twelve final simulation checkpoints cover these features at 60 MHz. Physical USB, reset during all blocking transfers, and broader Chapter 9 coverage remain separate work. [Buffered control responder](usb.md#reusable-endpoint-zero-control-responder) · [RTL freeze](../test/README.md#framed-buffered-rtl-freeze-at-60-mhz)
 
-**10 Mbit/s Ethernet.** Start from an external 10BASE-T PHY with a documented MII interface. Prototype transmit first with a modeled 2.5 MHz nibble clock, four data pins, and transmit enable. Measure timing with a four-bit mode of the same transfer datapath, and put frame assembly and policy in the uploaded program. Verify preamble, frame bytes, padding, FCS, and interframe gap before adding receive. Budget receive pins, clock-domain behavior, and PHY wiring separately. The initial target is digital MAC-side framing. Direct 10BASE-T signaling and full-speed USB are later targets gated by pin timing, clock recovery, and hardware verification. [10BASE-T/MII timing](https://ww1.microchip.com/downloads/en/devicedoc/00002165b.pdf#page=18) · [Tiny Tapeout board and external electronics](https://tinytapeout.com/competitions/jane-street-tt-protocol-emulator/#pins-speed-and-the-board)
+**10 Mbit/s Ethernet.** The frozen RTL transmits digital Manchester symbols with a three-clock half-bit at 60 MHz. The 224-word full-frame transmitter generates the FCS and streams 72 wire bytes (preamble, SFD and a 64-byte frame) in 57.6 µs. A reusable 256-word responder filters a configured local MAC, accepts arbitrary source MAC, type and 46-byte payload values, checks the incoming FCS, exchanges addresses and computes the reply FCS. A compact CRC workspace uses the original FCS field while preserving the variable source MAC. A marker-driven serial loop streams all 64 raw reply bytes. Tests cover multiple local/source addresses, successive transactions, ±1.5% bit-period drift, 6 ns edge jitter and rejection of wrong-address and corrupted frames. The previous fixed-MAC program retains optional payload edits. Larger frames, combined response policies, processing latency and physical 10BASE-T signaling remain future checkpoints. [Full-frame TX](ethernet.md#ethernet-full-frame-transmission) · [Preamble and SFD](ethernet.md#ethernet-preamble-and-start-frame-delimiter) · [Configurable MAC responder](ethernet.md#ethernet-configurable-mac-responder) · [Tiny Tapeout board and external electronics](https://tinytapeout.com/competitions/jane-street-tt-protocol-emulator/#pins-speed-and-the-board)
 
 ## Release decision
 

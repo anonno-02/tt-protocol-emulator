@@ -2,7 +2,7 @@
 
 **A programmable serial protocol engine for Tiny Tapeout.** Upload a program to control eight bidirectional pins with up to 256 instructions and 64 writable data bytes. The framed buffered RTL passed the 60 MHz SRAM build, post-route setup, hold and slew checks, and Tiny Tapeout precheck. The test suite uses 20 MHz for legacy uploads and 60 MHz for the newer transfer demos.
 
-[Architecture and ISA](docs/isa.md) · [RTL roadmap](docs/rtl-roadmap.md) · [Demo and bench guide](docs/bench.md) · [USB simulation guide](docs/usb.md) · [Verification](test/README.md) · [Tiny Tapeout datasheet](docs/info.md)
+[Architecture and ISA](docs/isa.md) · [RTL roadmap](docs/rtl-roadmap.md) · [Demo and bench guide](docs/bench.md) · [USB simulation guide](docs/usb.md) · [Ethernet simulation guide](docs/ethernet.md) · [Verification](test/README.md) · [Tiny Tapeout datasheet](docs/info.md)
 
 ## Demonstrated protocols
 
@@ -13,9 +13,10 @@
 | SPI | Modes 0–3 | The software controller runs at 100 kHz. The generated-clock hardware burst sustained 2.5 MHz in RTL simulation at a 60 MHz core clock. The external-clock burst also exchanges buffered bytes in all four modes in simulation. |
 | SWD | IDCODE read, 1 MHz SWCLK | A 20-word upload checks request parity and returns ACK OK, the IDCODE, and even data parity with turnaround in both directions. |
 | PS/2 | Keyboard-to-host | Sends up to 32 scan-code bytes with odd parity and checks for host inhibit before each frame. |
-| Low-speed USB | 1.5 Mbit/s | The 60 MHz buffered demo handles SET_ADDRESS and both full 18-byte descriptors in one upload. The 20 MHz software-driven demo extends the sequence through configuration 1 selection and readback, interface 0 selection and readback, and GET_STATUS for the device, interface 0, and endpoint 0. |
+| Low-speed USB | 1.5 Mbit/s | One 60 MHz buffered control responder serves SET_ADDRESS, variable-length device and configuration descriptors, configuration and interface selection/readback, and three GET_STATUS recipients. It supports tested retries and idle bus reset. |
+| Ethernet Manchester TX/RX | 10 Mbit/s | At 60 MHz, a reusable 256-word responder filters an upload-configured destination MAC, accepts arbitrary source MAC and payload data, validates incoming FCS, exchanges both addresses and generates a new FCS for the complete reply. A fixed-MAC variant also supports configurable payload edits. [Full-frame TX](docs/ethernet.md#ethernet-full-frame-transmission) · [Configurable MAC responder](docs/ethernet.md#ethernet-configurable-mac-responder) |
 
-All demos have been verified in digital simulation. The capacity revision accepts the legacy uploads used for PS/2 and USB. The framed buffered RTL is frozen at the [60 MHz SRAM checkpoint](test/README.md#framed-buffered-rtl-freeze-at-60-mhz). The [original RTL source hashes](test/rtl-freeze.sha256) record the earlier freeze.
+The demos have been verified in digital simulation. Ethernet uses a single digital Manchester pin and currently handles minimum-size frames. Physical Ethernet and USB interfaces await bench testing. The capacity revision accepts the legacy uploads used for PS/2 and USB. The framed buffered RTL is frozen at the [60 MHz SRAM checkpoint](test/README.md#framed-buffered-rtl-freeze-at-60-mhz). The [original RTL source hashes](test/rtl-freeze.sha256) record the earlier freeze.
 
 ## Quick start
 
@@ -27,21 +28,23 @@ python -m pytest -q test/test_assembler.py
 python test/run_rtl.py
 ```
 
-Generate a PS/2 A-key press and release program. The generator reports **92 of 128 instruction slots** on stderr and writes the upload frame on stdout.
+Generate any of the following example uploads. Each generator writes the loader frame to stdout and reports instruction usage on stderr.
 
 ```sh
 python test/ps2_program.py 0x1C 0xF0 0x1C > ps2.nibbles
+python test/usb_ls_buffered_control_program.py > usb_control.nibbles
+python test/ethernet_program.py --receive 64 --local-mac 02:13:57:9b:df:24 > ethernet_mac.nibbles
 ```
 
-In Windows PowerShell, use `| Set-Content -Encoding ascii ps2.nibbles` in place of redirection. The 60 MHz SET_ADDRESS and both-descriptor upload uses **254 of 256 instruction slots** and **62 of 64 buffer bytes**. [Board demo catalog](docs/bench.md#generate-an-upload-file) · [Buffered USB demo](docs/usb.md#framed-set_address-and-both-descriptors)
+In Windows PowerShell, replace `> FILE` with `| Set-Content -Encoding ascii FILE`. The PS/2 example runs at 20 MHz. USB and Ethernet responders run at 60 MHz and use all 256 instruction slots, with 60 and 64 data bytes respectively. [Board demo catalog](docs/bench.md#generate-an-upload-file) · [Buffered USB control responder](docs/usb.md#reusable-endpoint-zero-control-responder)
 
 ## Verification status
 
 | Check | Status |
 | --- | --- |
-| RTL and assembler tests | All 65 RTL tests passed with both SRAM and flip-flop instruction memory. All 3 assembler tests passed. This includes the 20 MHz compatibility tests and targeted 60 MHz transfer tests. |
+| RTL and assembler tests | **87/87** passed with each instruction-memory variant. **3/3** assembler tests passed. Includes all 12 USB and 10 Ethernet checkpoints. |
 | Framed buffered RTL freeze | Commit `9b23dc76` generated GDS and passed Tiny Tapeout precheck at 60 MHz. Setup, hold, and maximum slew passed at all three corners. [Corner results and source hashes](test/README.md#framed-buffered-rtl-freeze-at-60-mhz) |
-| Gate-level simulation | The earlier generated-clock SRAM netlist at `2d98401` passed 36 GitHub gate-level tests. The 65-test result above is for RTL simulation. [Gate-level history](test/README.md#recorded-results) |
+| Gate-level simulation | All 65 tests at `67b8492` passed on the frozen SRAM netlist. The expanded 87-test suite has passed locally in RTL simulation. [GitHub gate-level job](https://github.com/anonno-02/tt-protocol-emulator/actions/runs/50103194721/job/154493006173) |
 | Datasheet and layout viewer | GitHub Actions builds the PDF and deploys the layout viewer from a full `main` build. [Workflow details](test/README.md#layout-and-gate-level-checks) |
 | Physical bench | Pending. The protocol results above come from digital simulation. |
 
@@ -54,7 +57,7 @@ In Windows PowerShell, use `| Set-Content -Encoding ascii ps2.nibbles` in place 
 | [`src/`](src/) | Verilog wrapper, loader, instruction engine, and buffered transfer datapath, with the CMOS5L build configuration. |
 | [`test/`](test/) | Python assembler, program generators, pin-level tests, and RTL freeze manifests. |
 | [`examples/`](examples/) | Demo-board loader, TMP117 fan scenario, and Arduino sketch. |
-| [`docs/`](docs/) | Datasheet, instruction reference, and bench guide. |
+| [`docs/`](docs/) | Datasheet, instruction reference, USB and Ethernet simulation guides, and bench guide. |
 
 ## Project notes
 

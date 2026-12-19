@@ -2,7 +2,28 @@
 
 [Project overview](../README.md) · [Demo and bench guide](bench.md) · [Verification](../test/README.md)
 
-The software-driven USB programs run in simulation at 20 MHz. The framed buffered GET_DESCRIPTOR demo runs at 60 MHz. The cocotb host models the low-speed USB bus as digital pad signals. Physical USB requires a suitable electrical interface and remains unverified.
+The software-driven USB programs run in simulation at 20 MHz. The reusable framed buffered endpoint-zero responder runs at 60 MHz and serves repeated standard control requests from one upload. The cocotb host models the low-speed USB bus as digital pad signals. Physical USB requires a suitable electrical interface and remains unverified.
+
+## Reusable endpoint-zero control responder
+
+`usb_buffered_control.nibbles` uses all **256 instruction slots** and **60 buffer bytes** at 60 MHz. The program starts at address zero and serves successive requests as they arrive. It accepts SET_ADDRESS, device and configuration GET_DESCRIPTOR, SET_CONFIGURATION for values 0 and 1, GET_CONFIGURATION, device/interface/endpoint-zero GET_STATUS, GET_INTERFACE and SET_INTERFACE for interface 0 and alternate setting 0.
+
+Generate the current responder from the repository root.
+
+```sh
+python test/usb_ls_buffered_control_program.py > usb_buffered_control.nibbles
+```
+
+The 50-byte preload contains two handshake packets, a ten-byte TX work area and the two raw 18-byte descriptors. The ten-byte RX work area is shared by token and data reception. During an IN transaction, the program copies up to eight descriptor bytes to the TX work area. An acknowledged data packet advances the DATA toggle and the next transfer position. A missing ACK leaves the current packet available for retransmission. The address and configuration update after the corresponding status ACK.
+
+| Pin | Function |
+| --- | --- |
+| `uio[0:1]` | D−, D+ |
+| `uio[4]` | Ready |
+| `uio[5]` | SET_ADDRESS committed |
+| `uio[6]` | Configuration 1 active |
+
+The fixture supports repeated descriptor requests with positive `wLength`, including partial reads and lengths exceeding the descriptor size. Tests cover foreign addresses, malformed CRC, unsupported reads and zero-length control writes that return STALL on IN, missing IN-data ACK, duplicate zero-length OUT status, and idle bus reset followed by re-enumeration. The idle loop observes SE0 and returns to address zero without another upload. Further coverage includes bus reset during blocking receives, additional invalid request fields, unsupported OUT data stages, suspend/resume and physical USB. [Final test coverage](../test/README.md#buffered-control-responder-checkpoints)
 
 ## Generate an upload file
 
@@ -18,6 +39,7 @@ python test/usb_ls_descriptor_program.py --device > usb_device_descriptor.nibble
 python test/usb_ls_buffered_descriptor_program.py --address 0 --length 18 > usb_buffered_device_descriptor.nibbles
 python test/usb_ls_buffered_descriptor_program.py --set-address-first --address 5 > usb_buffered_address_and_descriptor.nibbles
 python test/usb_ls_buffered_descriptor_program.py --set-address-first --include-configuration --address 5 --length 18 > usb_buffered_address_and_both_descriptors.nibbles
+python test/usb_ls_buffered_control_program.py > usb_buffered_control.nibbles
 python test/usb_ls_descriptor_program.py --set-address 5 > usb_set_address.nibbles
 python test/usb_ls_combined_program.py > usb_address_and_descriptor.nibbles
 python test/usb_ls_combined_program.py --configuration > usb_both_descriptors.nibbles
@@ -46,6 +68,7 @@ python test/usb_ls_combined_program.py --get-endpoint-status > usb_get_endpoint_
 | Full device descriptor read | 132 | 36 |
 | SET_ADDRESS and full device descriptor | 218 | 38 |
 | SET_ADDRESS and both full descriptors | 254 | 62 |
+| Reusable endpoint-zero control responder | 256 | 60 |
 
 | 20 MHz software-driven upload ends after | Instruction slots used | Buffer bytes used |
 | --- | ---: | ---: |

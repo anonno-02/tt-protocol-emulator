@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 
 from pathlib import Path
+from zlib import crc32
 
 import cocotb
 from cocotb.clock import Clock
@@ -10,6 +11,17 @@ from cocotb.utils import get_sim_time
 
 from assembler import Assembler
 from burst_program import burst_transfer, configure_burst
+from ethernet_program import (
+    CRC_FEEDBACK_MASK as ETHERNET_CRC_FEEDBACK, CRC_OK as ETHERNET_CRC_OK,
+    CRC_ONE as ETHERNET_CRC_ONE,
+    DONE as ETHERNET_DONE, READBACK as ETHERNET_READBACK,
+    READBACK_CLOCKS as ETHERNET_READBACK_CLOCKS, READY as ETHERNET_READY,
+    RX as ETHERNET_RX, SFD as ETHERNET_SFD, TX as ETHERNET_TX,
+    RESPONDER_FRAME as ETHERNET_RESPONDER_FRAME,
+    REPEAT_LOCAL_MAC as ETHERNET_REPEAT_LOCAL, REPEAT_PEER_MAC as ETHERNET_REPEAT_PEER,
+    repeated_reply,
+    crc32_generate_upload, ethernet_frame_upload, manchester_receive_upload, manchester_upload,
+)
 from i2c_program import address_ack, tmp117_id
 from ps2_program import CLOCK as PS2_CLOCK, DATA as PS2_DATA, ps2_keyboard
 from spi_program import (
@@ -18,6 +30,7 @@ from spi_program import (
 )
 from swd_program import SWCLK, SWDIO, swd_idcode
 from tmp117_program import read_scenario, tmp117_startup
+from usb_ls_buffered_control_program import buffered_control_program
 from usb_ls_buffered_descriptor_program import (
     ADDRESS_ACTIVE as BUFFERED_ADDRESS_ACTIVE, COMPLETE as BUFFERED_DESCRIPTOR_COMPLETE,
     usb_ls_buffered_get_device_descriptor,
@@ -1876,6 +1889,717 @@ async def test_hardware_timed_serial_burst_60mhz(dut):
     assert int(dut.uio_oe.value) == 0, "Burst resumed after reset"
 
 
+async def check_manchester_tx(dut, payload, *, held_mask=0, final_mask=0, release_clocks=0):
+    mask = 1 << ETHERNET_TX
+    started_ps = int(get_sim_time(unit="ps"))
+    decoded = bytearray()
+    for expected_byte in payload:
+        byte = 0
+        for bit in range(8):
+            bit_start_ps = int(get_sim_time(unit="ps"))
+            levels = []
+            for _ in range(2):
+                half_start_ps = int(get_sim_time(unit="ps"))
+                level = int(bool(int(dut.uio_out.value) & mask))
+                levels.append(level)
+                for _ in range(3):
+                    assert int(dut.uio_oe.value) == mask | held_mask
+                    assert int(bool(int(dut.uio_out.value) & mask)) == level
+                    await FallingEdge(dut.clk)
+                assert abs(int(get_sim_time(unit="ps")) - half_start_ps - 50_000) <= 2
+            expected_bit = (expected_byte >> bit) & 1
+            assert levels == [1 - expected_bit, expected_bit], (
+                f"Invalid Manchester transition at byte {len(decoded)}, bit {bit}")
+            byte |= levels[1] << bit
+            assert abs(int(get_sim_time(unit="ps")) - bit_start_ps - 100_000) <= 4
+        decoded.append(byte)
+    assert bytes(decoded) == payload
+    elapsed_ps = int(get_sim_time(unit="ps")) - started_ps
+    assert elapsed_ps == len(payload) * 8 * 6 * 16_666
+    # A buffered tail can retain its final software output level while the
+    # engine advances past the burst. It must not add a transition.
+    for _ in range(release_clocks):
+        if int(dut.uio_oe.value) == final_mask:
+            break
+        assert int(dut.uio_oe.value) == mask | held_mask
+        assert int(bool(int(dut.uio_out.value) & mask)) == levels[-1]
+        await FallingEdge(dut.clk)
+    assert int(dut.uio_oe.value) == final_mask, "Manchester output did not release after the final bit"
+    return bytes(decoded), elapsed_ps
+
+
+@cocotb.test()
+async def test_ethernet_manchester_tx_60mhz(dut):
+    host = LoaderHost(dut, clock_ps=16_666)
+    mask = 1 << ETHERNET_TX
+
+    # Exercise every possible input byte, full-buffer overlap, partial and
+    # single-byte uploads. All payloads enter the chip as raw Ethernet bytes.
+    payloads = [b"\x00", b"\xff", b"\x55\x55\x55\x55\x55\x55\x55\xd5"]
+    payloads.extend(bytes(range(start, start + 32)) for start in range(0, 256, 32))
+    for payload in payloads:
+        words, data = manchester_upload(payload)
+        assert len(words) <= 256 and len(data) == 2 * len(payload) <= 64
+        await host.reset()
+        await host.start(words, data=data, extended=True)
+        for _ in range(32 * len(payload) + 32):
+            await FallingEdge(dut.clk)
+            enables = int(dut.uio_oe.value)
+            assert enables in (0, mask)
+            if enables:
+                break
+        else:
+            raise AssertionError("Manchester burst did not start")
+
+        await check_manchester_tx(dut, payload)
+        await ClockCycles(dut.clk, 12, rising=False)
+        assert int(dut.uio_oe.value) == 0
+
+
+async def read_manchester_capture(dut, payload, *, detect_sfd=False, prefix_bits=0):
+    rx_mask = 1 << ETHERNET_RX
+    ready_mask = 1 << ETHERNET_READY
+    done_mask = 1 << ETHERNET_DONE
+    readback_mask = 1 << ETHERNET_READBACK
+    sfd_mask = 1 << ETHERNET_SFD if detect_sfd else 0
+    complete_mask = ready_mask | done_mask | sfd_mask
+    sfd_ps = None
+    for _ in range((len(payload) * 8 + prefix_bits) * 8 + 128):
+        await FallingEdge(dut.clk)
+        enables = int(dut.uio_oe.value)
+        assert not enables & rx_mask, "Manchester RX must release the input"
+        if sfd_mask and enables & sfd_mask and sfd_ps is None:
+            assert int(dut.uio_out.value) & sfd_mask
+            sfd_ps = int(get_sim_time(unit="ps"))
+        if enables & readback_mask:
+            assert enables == complete_mask | readback_mask
+            assert int(dut.uio_out.value) & done_mask
+            break
+    else:
+        raise AssertionError("Manchester receiver did not finish")
+
+    decoded = bytearray()
+    for _ in payload:
+        byte = 0
+        for bit in range(8):
+            level = int(bool(int(dut.uio_out.value) & readback_mask))
+            byte |= level << bit
+            for _ in range(ETHERNET_READBACK_CLOCKS):
+                assert int(dut.uio_oe.value) == complete_mask | readback_mask
+                assert int(bool(int(dut.uio_out.value) & readback_mask)) == level
+                await FallingEdge(dut.clk)
+        decoded.append(byte)
+    assert bytes(decoded) == payload, f"Manchester data mismatch: {decoded.hex()} != {payload.hex()}"
+    assert int(dut.uio_oe.value) == complete_mask
+    return sfd_ps
+
+
+def ethernet_wire_bits(payload):
+    return [(byte >> bit) & 1 for byte in payload for bit in range(8)]
+
+
+def manchester_edge_ps(index, drift_ppm, jitter):
+    return round(index * 50_000 * (1 + drift_ppm / 1_000_000)) + jitter[index % len(jitter)]
+
+
+async def drive_manchester_bits(dut, bits, drift_ppm, jitter):
+    levels = [level for bit in bits for level in (1 - bit, bit)]
+    for index, level in enumerate(levels):
+        dut.uio_in.value = (1 << ETHERNET_RX) if level else 0
+        current = manchester_edge_ps(index, drift_ppm, jitter)
+        following = manchester_edge_ps(index + 1, drift_ppm, jitter)
+        await Timer(following - current, unit="ps")
+    dut.uio_in.value = 0
+
+
+@cocotb.test()
+async def test_ethernet_manchester_rx_recovery_60mhz(dut):
+    host = LoaderHost(dut, clock_ps=16_666)
+    ready_mask = 1 << ETHERNET_READY
+    jitter = (0, 6_000, -5_000, 3_000, -6_000, 4_000, -2_000)
+    cases = [
+        (b"\x01", 0, 1_000, (0,)),
+        (b"\x55" * 7 + b"\xd5", 0, 8_000, (0,)),
+        (b"\x55" + b"\x00\xff\x55\xaa" * 15 + b"\x80\x01\xff", 0, 12_000, jitter),
+    ]
+    # All 256 byte values, with a known rising preamble midpoint to acquire
+    # the initial phase. At ±1.5%, an uncorrected 64-byte sampling clock
+    # accumulates more than seven whole bits of phase error.
+    for index, start in enumerate(range(0, 256, 63)):
+        payload = b"\x55" + bytes(range(start, min(start + 63, 256)))
+        cases.append((payload, 15_000 if index % 2 == 0 else -15_000,
+                      2_000 + 3_000 * index, jitter))
+
+    for payload, drift_ppm, phase_ps, edge_jitter in cases:
+        words, preload = manchester_receive_upload(len(payload))
+        assert len(words) <= 256 and len(preload) == len(payload) - 1
+        dut.uio_in.value = 0
+        await host.reset()
+        await host.start(words, data=preload, extended=True)
+        for _ in range(16):
+            await FallingEdge(dut.clk)
+            if int(dut.uio_out.value) & ready_mask:
+                break
+        else:
+            raise AssertionError("Manchester receiver did not arm")
+        assert int(dut.uio_oe.value) == ready_mask
+
+        captured = cocotb.start_soon(read_manchester_capture(dut, payload))
+        await Timer(10 * 16_666 + phase_ps, unit="ps")
+        await drive_manchester_bits(dut, ethernet_wire_bits(payload), drift_ppm, edge_jitter)
+        await captured
+        dut._log.info("Manchester recovered %d bytes at %+d ppm, jitter up to %d ps",
+                      len(payload), drift_ppm, max(map(abs, edge_jitter)))
+
+
+@cocotb.test()
+async def test_ethernet_manchester_preamble_sfd_60mhz(dut):
+    host = LoaderHost(dut, clock_ps=16_666)
+    ready_mask = 1 << ETHERNET_READY
+    jitter = (0, 6_000, -5_000, 3_000, -6_000, 4_000, -2_000)
+    normal_prefix = ethernet_wire_bits(b"\x55" * 7 + b"\xd5")
+    short_prefix = ethernet_wire_bits(b"\x55" * 2 + b"\xd5")
+    cases = [
+        (normal_prefix, b"\x00", 0, 1_000, (0,)),
+        (short_prefix, bytes(range(64)), 15_000, 4_000, jitter),
+        (normal_prefix[1:], bytes(range(255, 191, -1)), -15_000, 9_000, jitter),
+        (normal_prefix, b"\x55\xd5\x00\xff\x96\x3c", 0, 13_000, jitter),
+    ]
+    invalid_candidates = (
+        b"\xd5",                     # Delimiter without a qualified preamble.
+        b"\x55" + b"\xd5",            # Too few alternating midpoints.
+        b"\x55" * 7,                 # Missing delimiter; transition timeout.
+        b"\x55" * 7 + b"\x54",        # Wrong delimiter (repeated zero).
+        b"\x55\x54" + b"\x55" * 5 + b"\xd5",  # Corrupt qualification.
+    )
+
+    for index, (prefix, payload, drift, phase, edge_jitter) in enumerate(cases):
+        words, preload = manchester_receive_upload(len(payload), detect_sfd=True)
+        assert len(words) <= 256 and len(preload) == len(payload) - 1
+        dut.uio_in.value = 0
+        await host.reset()
+        await host.start(words, data=preload, extended=True)
+        await ClockCycles(dut.clk, 24, rising=False)
+        assert int(dut.uio_oe.value) == ready_mask
+
+        if index == 3:
+            # All rejected candidates and the subsequent valid frame use the
+            # same upload. SFD and DONE are latched, so any false lock fails.
+            for candidate in invalid_candidates:
+                await drive_manchester_bits(dut, ethernet_wire_bits(candidate), drift, edge_jitter)
+                await ClockCycles(dut.clk, 24, rising=False)
+                assert int(dut.uio_oe.value) == ready_mask, f"False SFD for {candidate.hex()}"
+
+        captured = cocotb.start_soon(read_manchester_capture(
+            dut, payload, detect_sfd=True, prefix_bits=len(prefix)))
+        await Timer(20 * 16_666 + phase, unit="ps")
+        start_ps = int(get_sim_time(unit="ps"))
+        delimiter_mid_ps = start_ps + manchester_edge_ps(2 * len(prefix) - 1, drift, edge_jitter)
+        await drive_manchester_bits(dut, prefix + ethernet_wire_bits(payload), drift, edge_jitter)
+        detected_ps = await captured
+        assert detected_ps is not None
+        assert 0 < detected_ps - delimiter_mid_ps <= 5 * 16_666, "SFD marker missed delimiter midpoint"
+        dut._log.info("SFD recognized after %d prefix bits, captured %d bytes at %+d ppm",
+                      len(prefix), len(payload), drift)
+
+
+async def enable_ethernet_crc_feedback(dut):
+    """Model the synchronized input path of two driven bidirectional pads."""
+    for _ in range(32):
+        if int(dut.uio_oe.value) & ETHERNET_CRC_FEEDBACK == ETHERNET_CRC_FEEDBACK:
+            levels = int(dut.uio_out.value) & ETHERNET_CRC_FEEDBACK
+            assert levels == 1 << ETHERNET_CRC_ONE
+            dut.uio_in.value = (int(dut.uio_in.value) & ~ETHERNET_CRC_FEEDBACK) | levels
+            return
+        await FallingEdge(dut.clk)
+    raise AssertionError("CRC feedback pins did not enable")
+
+
+@cocotb.test()
+async def test_ethernet_crc32_generate_60mhz(dut):
+    host = LoaderHost(dut, clock_ps=16_666)
+    done_mask = 1 << ETHERNET_DONE
+    readback_mask = 1 << ETHERNET_READBACK
+    bodies = (b"", b"123456789", b"\x00", b"\xff" * 60,
+              bytes.fromhex("ffffffffffff0200000000010800") + bytes(range(46)))
+    for body in bodies:
+        words, preload = crc32_generate_upload(body)
+        assert len(words) <= 256 and len(preload) == len(body)
+        dut.uio_in.value = 0
+        await host.reset()
+        await host.start(words, data=preload, extended=True)
+        await enable_ethernet_crc_feedback(dut)
+        for _ in range(len(body) * 8 * 220 + 128):
+            await FallingEdge(dut.clk)
+            if int(dut.uio_oe.value) & readback_mask:
+                assert int(dut.uio_oe.value) == done_mask | readback_mask
+                assert int(dut.uio_out.value) & done_mask
+                break
+        else:
+            raise AssertionError("CRC generator did not transmit the FCS")
+
+        generated = bytearray()
+        for _ in range(4):
+            byte = 0
+            for bit in range(8):
+                level = int(bool(int(dut.uio_out.value) & readback_mask))
+                byte |= level << bit
+                for _ in range(ETHERNET_READBACK_CLOCKS):
+                    assert int(dut.uio_oe.value) == done_mask | readback_mask
+                    assert int(bool(int(dut.uio_out.value) & readback_mask)) == level
+                    await FallingEdge(dut.clk)
+            generated.append(byte)
+        assert int(dut.uio_oe.value) == done_mask
+        expected = crc32(body).to_bytes(4, "little")
+        assert bytes(generated) == expected, f"CRC FCS {generated.hex()} != {expected.hex()}"
+        if body == b"123456789":
+            assert generated == bytes.fromhex("26 39 f4 cb")
+        dut._log.info("Generated CRC32 FCS %s for %d bytes", generated.hex(), len(body))
+
+
+@cocotb.test()
+async def test_ethernet_full_frame_tx_60mhz(dut):
+    host = LoaderHost(dut, clock_ps=16_666)
+    tx_mask = 1 << ETHERNET_TX
+    prefix = b"\x55" * 7 + b"\xd5"
+    bodies = (
+        bytes.fromhex("ffffffffffff02000000000188b5") + bytes(46),
+        bytes.fromhex("02000000000202000000000188b5") + bytes(range(46)),
+        bytes.fromhex("01005e0000010200000000fe88b5") + b"\xff\x00\x55\xaa" * 11 + b"\x96\x69",
+    )
+    for body in bodies:
+        words, preload = ethernet_frame_upload(body)
+        assert len(words) <= 256 and len(preload) == 60
+        dut.uio_in.value = 0
+        await host.reset()
+        await host.start(words, data=preload, extended=True)
+        await enable_ethernet_crc_feedback(dut)
+        for _ in range(len(body) * 8 * 220 + 128):
+            await FallingEdge(dut.clk)
+            if int(dut.uio_oe.value) & tx_mask:
+                assert int(dut.uio_oe.value) == tx_mask
+                break
+        else:
+            raise AssertionError("Full Ethernet frame did not start")
+
+        expected_fcs = crc32(body).to_bytes(4, "little")
+        wire, elapsed_ps = await check_manchester_tx(dut, prefix + body + expected_fcs)
+        assert len(wire) == 72 and len(wire[8:]) == 64
+        assert wire[:8] == prefix and wire[8:-4] == body
+        assert crc32(wire[8:]) == 0x2144DF1C
+        await ClockCycles(dut.clk, 12, rising=False)
+        assert int(dut.uio_oe.value) == 0
+        dut._log.info("Continuous 72-byte Ethernet wire frame, FCS %s, duration %.2f us",
+                      wire[-4:].hex(), elapsed_ps / 1_000_000)
+
+
+@cocotb.test()
+async def test_ethernet_crc32_fcs_validation_60mhz(dut):
+    host = LoaderHost(dut, clock_ps=16_666)
+    ready_mask = 1 << ETHERNET_READY
+    sfd_mask = 1 << ETHERNET_SFD
+    done_mask = 1 << ETHERNET_DONE
+    crc_ok_mask = 1 << ETHERNET_CRC_OK
+    prefix = ethernet_wire_bits(b"\x55" * 7 + b"\xd5")
+    jitter = (0, 6_000, -5_000, 3_000, -6_000, 4_000, -2_000)
+    body = bytes.fromhex("ffffffffffff0200000000010800") + bytes(range(46))
+    frame = body + crc32(body).to_bytes(4, "little")
+    assert len(frame) == 64
+    cases = [(frame, True, 0), (frame, True, 15_000), (frame, True, -15_000)]
+    for offset, bit in ((0, 0), (14, 7), (59, 3), (60, 0), (63, 7)):
+        corrupted = bytearray(frame)
+        corrupted[offset] ^= 1 << bit
+        cases.append((bytes(corrupted), False, 15_000 if offset % 2 else -15_000))
+
+    for received, expected_ok, drift in cases:
+        words, preload = manchester_receive_upload(len(received), validate_fcs=True)
+        assert len(words) <= 256 and len(preload) == len(received) - 1
+        dut.uio_in.value = 0
+        await host.reset()
+        await host.start(words, data=preload, extended=True)
+        await ClockCycles(dut.clk, 24, rising=False)
+        assert int(dut.uio_oe.value) == ready_mask
+        await Timer(3_000, unit="ps")
+        await drive_manchester_bits(dut, prefix + ethernet_wire_bits(received), drift, jitter)
+        received_ps = int(get_sim_time(unit="ps"))
+        assert int(dut.uio_out.value) & sfd_mask
+        await enable_ethernet_crc_feedback(dut)
+        for _ in range(len(received) * 8 * 220 + 128):
+            await FallingEdge(dut.clk)
+            if int(dut.uio_out.value) & done_mask:
+                break
+        else:
+            raise AssertionError("CRC validation did not complete")
+        assert int(dut.uio_oe.value) == ready_mask | sfd_mask | done_mask | crc_ok_mask
+        assert bool(int(dut.uio_out.value) & crc_ok_mask) == expected_ok
+        assert (crc32(received) == 0x2144DF1C) == expected_ok
+        elapsed_us = (int(get_sim_time(unit="ps")) - received_ps) / 1_000_000
+        dut._log.info("FCS %s at %+d ppm after %.2f us", "accepted" if expected_ok else "rejected",
+                      drift, elapsed_us)
+
+
+@cocotb.test()
+async def test_ethernet_frame_responder_60mhz(dut):
+    host = LoaderHost(dut, clock_ps=16_666)
+    tx_mask = 1 << ETHERNET_TX
+    ready_mask = 1 << ETHERNET_READY
+    sfd_mask = 1 << ETHERNET_SFD
+    done_mask = 1 << ETHERNET_DONE
+    crc_ok_mask = 1 << ETHERNET_CRC_OK
+    status_mask = ready_mask | sfd_mask | crc_ok_mask
+    prefix = b"\x55" * 7 + b"\xd5"
+    response = ETHERNET_RESPONDER_FRAME
+    assert len(response) == 64 and crc32(response) == 0x2144DF1C
+    header = response[6:12] + response[:6] + response[12:14]
+    body = header + bytes(range(46))
+    other_body = header + b"\xaa\x55\xff\x00" * 11 + b"\x69\x96"
+    request = body + crc32(body).to_bytes(4, "little")
+    other_request = other_body + crc32(other_body).to_bytes(4, "little")
+    corrupt_body = bytearray(request)
+    corrupt_body[14] ^= 0x80
+    corrupt_fcs = bytearray(other_request)
+    corrupt_fcs[-1] ^= 1
+    jitter = (0, 6_000, -5_000, 3_000, -6_000, 4_000, -2_000)
+    words, preload = manchester_receive_upload(64, respond=True)
+    assert len(words) <= 256 and len(preload) == 63
+
+    cases = ((request, True, 0), (other_request, True, 15_000),
+             (request, True, -15_000), (bytes(corrupt_body), False, 0),
+             (bytes(corrupt_fcs), False, -15_000))
+    for index, (incoming, valid, drift) in enumerate(cases):
+        dut.uio_in.value = 0
+        await host.reset()
+        await host.start(words, data=preload, extended=True)
+        await ClockCycles(dut.clk, 24, rising=False)
+        assert int(dut.uio_oe.value) == ready_mask
+        if index == 0:
+            await drive_manchester_bits(dut, ethernet_wire_bits(b"\x55" * 7), 0, jitter)
+            await ClockCycles(dut.clk, 24, rising=False)
+            assert int(dut.uio_oe.value) == ready_mask, "Missing SFD triggered a response"
+        await Timer(3_000, unit="ps")
+        await drive_manchester_bits(dut, ethernet_wire_bits(prefix + incoming), drift, jitter)
+        incoming_end = int(get_sim_time(unit="ps"))
+        assert int(dut.uio_out.value) & sfd_mask
+        await enable_ethernet_crc_feedback(dut)
+        for _ in range(len(incoming) * 8 * 220 + 128):
+            await FallingEdge(dut.clk)
+            enables = int(dut.uio_oe.value)
+            if enables & tx_mask:
+                assert valid, "Corrupted frame triggered an Ethernet reply"
+                assert enables == status_mask | tx_mask
+                assert int(dut.uio_out.value) & crc_ok_mask
+                assert not int(dut.uio_out.value) & done_mask
+                break
+            if int(dut.uio_out.value) & done_mask:
+                assert not valid, "Valid frame completed without a reply"
+                assert enables == status_mask | done_mask
+                assert not int(dut.uio_out.value) & crc_ok_mask
+                break
+        else:
+            raise AssertionError("Responder did not finish CRC validation")
+
+        latency_us = (int(get_sim_time(unit="ps")) - incoming_end) / 1_000_000
+        if valid:
+            wire, duration = await check_manchester_tx(
+                dut, prefix + response, held_mask=status_mask, final_mask=status_mask | done_mask)
+            assert crc32(wire[8:]) == 0x2144DF1C
+            assert duration == 72 * 8 * 6 * 16_666
+            assert int(dut.uio_out.value) & done_mask
+        else:
+            await ClockCycles(dut.clk, 128, rising=False)
+            assert int(dut.uio_oe.value) == status_mask | done_mask
+        dut._log.info("Responder %s at %+d ppm after %.2f us", "replied" if valid else "rejected",
+                      drift, latency_us)
+
+
+@cocotb.test()
+async def test_ethernet_repeated_dynamic_responder_60mhz(dut):
+    host = LoaderHost(dut, clock_ps=16_666)
+    tx_mask = 1 << ETHERNET_TX
+    ready_mask = 1 << ETHERNET_READY
+    sfd_mask = 1 << ETHERNET_SFD
+    done_mask = 1 << ETHERNET_DONE
+    crc_ok_mask = 1 << ETHERNET_CRC_OK
+    status_mask = ready_mask | sfd_mask | done_mask | crc_ok_mask
+    prefix = b"\x55" * 7 + b"\xd5"
+    jitter = (0, 6_000, -5_000, 3_000, -6_000, 4_000, -2_000)
+
+    def request(command, *, destination=ETHERNET_REPEAT_LOCAL, source=ETHERNET_REPEAT_PEER):
+        body = destination + source + b"\xaa\xaa" + bytes([command]) + bytes(range(45))
+        return body + crc32(body).to_bytes(4, "little")
+
+    invalid_body = bytearray(request(1))
+    invalid_body[23] ^= 0x80
+    invalid_fcs = bytearray(request(0))
+    invalid_fcs[-1] ^= 1
+    # A change in either MAC has a newly computed, valid FCS. Filtering
+    # must reject it independently of the checksum result.
+    cases = (
+        (request(0x24), 0, 0, "command zero"),
+        (request(1, destination=b"\xab" + ETHERNET_REPEAT_LOCAL[1:]), None, 15_000, "wrong destination"),
+        (request(0xA7), 1, 15_000, "command one"),
+        (bytes(invalid_body), None, -15_000, "corrupt body"),
+        (request(1, source=ETHERNET_REPEAT_PEER[:-1] + b"\xaa"), None, 0, "wrong source"),
+        (bytes(invalid_fcs), None, 0, "corrupt FCS"),
+        (request(0x24), 0, -15_000, "command zero again"),
+    )
+    words, preload = manchester_receive_upload(64, repeat=True)
+    assert len(words) == 256 and len(preload) == 64
+    dut.uio_in.value = 0
+    await host.reset()
+    await host.start(words, data=preload, extended=True)
+    await ClockCycles(dut.clk, 24, rising=False)
+    assert int(dut.uio_oe.value) == ready_mask
+    await drive_manchester_bits(dut, ethernet_wire_bits(b"\x55" * 7), 0, jitter)
+    await ClockCycles(dut.clk, 24, rising=False)
+    assert int(dut.uio_oe.value) == ready_mask and not int(dut.uio_out.value) & done_mask
+
+    for incoming, expected, drift, name in cases:
+        await Timer(3_000, unit="ps")
+        await drive_manchester_bits(dut, ethernet_wire_bits(prefix + incoming), drift, jitter)
+        received_ps = int(get_sim_time(unit="ps"))
+        assert int(dut.uio_out.value) & sfd_mask
+        assert not int(dut.uio_out.value) & done_mask
+        feedback_seen = False
+        for _ in range(64 * 8 * 450 + 256):
+            await FallingEdge(dut.clk)
+            enables, levels = int(dut.uio_oe.value), int(dut.uio_out.value)
+            if enables & ETHERNET_CRC_FEEDBACK == ETHERNET_CRC_FEEDBACK and not feedback_seen:
+                assert levels & ETHERNET_CRC_FEEDBACK == 1 << ETHERNET_CRC_ONE
+                dut.uio_in.value = levels & ETHERNET_CRC_FEEDBACK
+                feedback_seen = True
+            if enables & tx_mask:
+                assert expected is not None, f"{name} unexpectedly triggered a reply"
+                assert enables == status_mask | tx_mask and levels & crc_ok_mask
+                assert feedback_seen and not levels & done_mask
+                break
+            if levels & done_mask:
+                assert expected is None, f"{name} completed without a reply"
+                assert enables == status_mask and not levels & crc_ok_mask
+                break
+        else:
+            raise AssertionError(f"Responder timed out on {name}")
+
+        latency_us = (int(get_sim_time(unit="ps")) - received_ps) / 1_000_000
+        if expected is not None:
+            reply = repeated_reply(expected)
+            wire, elapsed = await check_manchester_tx(dut, prefix + reply, held_mask=status_mask,
+                                                      final_mask=status_mask, release_clocks=3)
+            assert crc32(wire[8:]) == 0x2144DF1C
+            assert wire[-5] & 1 == expected and elapsed == 72 * 8 * 6 * 16_666
+            assert int(dut.uio_out.value) & done_mask
+        else:
+            assert feedback_seen == (name.startswith("corrupt"))
+        dut.uio_in.value = 0
+        await ClockCycles(dut.clk, 32, rising=False)
+        assert int(dut.uio_oe.value) == status_mask
+        assert int(dut.uio_out.value) & done_mask and not int(dut.uio_out.value) & sfd_mask
+        dut._log.info("Repeated responder %s after %.2f us", name, latency_us)
+
+
+@cocotb.test()
+async def test_ethernet_arbitrary_fcs_responder_60mhz(dut):
+    host = LoaderHost(dut, clock_ps=16_666)
+    tx_mask = 1 << ETHERNET_TX
+    ready_mask = 1 << ETHERNET_READY
+    sfd_mask = 1 << ETHERNET_SFD
+    done_mask = 1 << ETHERNET_DONE
+    crc_ok_mask = 1 << ETHERNET_CRC_OK
+    status_mask = ready_mask | sfd_mask | done_mask | crc_ok_mask
+    prefix = b"\x55" * 7 + b"\xd5"
+    jitter = (0, 6_000, -5_000, 3_000, -6_000, 4_000, -2_000)
+    patches = ((14, 0x42), (59, 0xA7))
+
+    def request(type_payload, *, destination=ETHERNET_REPEAT_LOCAL, source=ETHERNET_REPEAT_PEER):
+        body = destination + source + type_payload
+        assert len(body) == 60
+        return body + crc32(body).to_bytes(4, "little")
+
+    def expected_reply(incoming, selected_patches):
+        body = bytearray(incoming[6:12] + incoming[:6] + incoming[12:60])
+        for offset, byte in selected_patches:
+            body[offset] = byte
+        return bytes(body) + crc32(body).to_bytes(4, "little")
+
+    patterns = (
+        b"\x88\xb5" + bytes(range(46)),
+        b"\x08\x00" + b"\xff\x00\x55\xaa" * 11 + b"\x96\x69",
+        b"\x86\xdd" + bytes((index * 73 + 19) & 0xff for index in range(46)),
+    )
+    corrupt_body = bytearray(request(patterns[0]))
+    corrupt_body[22] ^= 0x80
+    corrupt_fcs = bytearray(request(patterns[1]))
+    corrupt_fcs[-1] ^= 1
+    cases = (
+        (request(patterns[0]), True, 0, "incrementing data"),
+        (request(patterns[1], destination=b"\xab" + ETHERNET_REPEAT_LOCAL[1:]), False, 0, "wrong destination"),
+        (request(patterns[1]), True, 15_000, "alternating data"),
+        (bytes(corrupt_body), False, -15_000, "corrupt body"),
+        (request(patterns[2], source=ETHERNET_REPEAT_PEER[:-1] + b"\xaa"), False, 0, "wrong source"),
+        (bytes(corrupt_fcs), False, 0, "corrupt FCS"),
+        (request(patterns[2]), True, -15_000, "arbitrary data after errors"),
+    )
+
+    # Verify both a pure arbitrary-payload echo and the full 256-word
+    # configurable patch upload. Transactions in the latter do not reload.
+    for selected_patches, selected_cases in (((), cases[:1]), (patches, cases)):
+        words, preload = manchester_receive_upload(64, arbitrary=True, patches=selected_patches)
+        assert len(words) <= 256 and len(preload) == 64
+        assert len(words) == 250 + 3 * len(selected_patches)
+        dut.uio_in.value = 0
+        await host.reset()
+        await host.start(words, data=preload, extended=True)
+        await ClockCycles(dut.clk, 24, rising=False)
+        assert int(dut.uio_oe.value) == ready_mask
+
+        for incoming, valid, drift, name in selected_cases:
+            await Timer(3_000, unit="ps")
+            await drive_manchester_bits(dut, ethernet_wire_bits(prefix + incoming), drift, jitter)
+            received_ps = int(get_sim_time(unit="ps"))
+            assert int(dut.uio_out.value) & sfd_mask
+            assert not int(dut.uio_out.value) & done_mask
+            feedback_seen = False
+            for _ in range(64 * 8 * 900 + 256):
+                await FallingEdge(dut.clk)
+                enables, levels = int(dut.uio_oe.value), int(dut.uio_out.value)
+                if enables & ETHERNET_CRC_FEEDBACK == ETHERNET_CRC_FEEDBACK and not feedback_seen:
+                    assert levels & ETHERNET_CRC_FEEDBACK == 1 << ETHERNET_CRC_ONE
+                    dut.uio_in.value = levels & ETHERNET_CRC_FEEDBACK
+                    feedback_seen = True
+                if enables & tx_mask:
+                    assert valid, f"{name} unexpectedly triggered a reply"
+                    assert enables == status_mask | ETHERNET_CRC_FEEDBACK | tx_mask
+                    assert feedback_seen and levels & crc_ok_mask and not levels & done_mask
+                    break
+                if levels & done_mask:
+                    assert not valid, f"{name} completed without a reply"
+                    assert enables == status_mask and not levels & crc_ok_mask
+                    break
+            else:
+                raise AssertionError(f"Arbitrary responder timed out on {name}")
+
+            latency_us = (int(get_sim_time(unit="ps")) - received_ps) / 1_000_000
+            if valid:
+                reply = expected_reply(incoming, selected_patches)
+                wire, elapsed = await check_manchester_tx(
+                    dut, prefix + reply, held_mask=status_mask | ETHERNET_CRC_FEEDBACK,
+                    final_mask=status_mask)
+                assert wire[8:14] == incoming[6:12] and wire[14:20] == incoming[:6]
+                assert crc32(wire[8:]) == 0x2144DF1C
+                assert wire[-4:] != incoming[-4:], "Reply incorrectly reused the request FCS"
+                assert elapsed == 72 * 8 * 6 * 16_666
+                assert int(dut.uio_out.value) & done_mask
+            else:
+                assert feedback_seen == name.startswith("corrupt")
+            dut.uio_in.value = 0
+            await ClockCycles(dut.clk, 32, rising=False)
+            assert int(dut.uio_oe.value) == status_mask
+            assert int(dut.uio_out.value) & done_mask and not int(dut.uio_out.value) & sfd_mask
+            dut._log.info("Arbitrary responder %s (%d patches): %s after %.2f us", name,
+                          len(selected_patches), "replied" if valid else "rejected", latency_us)
+
+
+@cocotb.test()
+async def test_ethernet_configurable_mac_responder_60mhz(dut):
+    host = LoaderHost(dut, clock_ps=16_666)
+    tx_mask = 1 << ETHERNET_TX
+    ready_mask = 1 << ETHERNET_READY
+    sfd_mask = 1 << ETHERNET_SFD
+    done_mask = 1 << ETHERNET_DONE
+    crc_ok_mask = 1 << ETHERNET_CRC_OK
+    status_mask = ready_mask | sfd_mask | done_mask | crc_ok_mask
+    prefix = b"\x55" * 7 + b"\xd5"
+    jitter = (0, 6_000, -5_000, 3_000, -6_000, 4_000, -2_000)
+    locals_ = (bytes.fromhex("0213579bdf24"), bytes.fromhex("a0b1c2d3e4f5"))
+    sources = tuple(bytes.fromhex(value) for value in
+                    ("021122334455", "a000ff4e7b40", "04ff00538081", "d26edfa001fe"))
+    patterns = (b"\x88\xb5" + bytes(range(46)),
+                b"\x08\x00" + b"\xff\x00\x55\xaa" * 11 + b"\x96\x69",
+                b"\x86\xdd" + bytes((index * 73 + 19) & 0xff for index in range(46)))
+
+    def request(destination, source, type_payload):
+        body = destination + source + type_payload
+        assert len(body) == 60
+        return body + crc32(body).to_bytes(4, "little")
+
+    for config_index, local in enumerate(locals_):
+        wrong_first = bytes([local[0] ^ 2]) + local[1:]
+        wrong_last = local[:-1] + bytes([local[-1] ^ 1])
+        corrupt = bytearray(request(local, sources[2], patterns[2]))
+        corrupt[24] ^= 0x40
+        corrupt_fcs = bytearray(request(local, sources[3], patterns[0]))
+        corrupt_fcs[-1] ^= 1
+        if config_index == 0:
+            cases = (
+                (request(local, sources[0], patterns[0]), True, 0, "source one"),
+                (request(wrong_first, sources[1], patterns[1]), False, 15_000, "wrong first MAC byte"),
+                (request(local, sources[1], patterns[1]), True, 15_000, "source two"),
+                (bytes(corrupt), False, -15_000, "corrupt body"),
+                (request(wrong_last, sources[2], patterns[2]), False, 0, "wrong last MAC byte"),
+                (bytes(corrupt_fcs), False, 0, "corrupt FCS"),
+                (request(local, sources[2], patterns[2]), True, -15_000, "source three after errors"),
+            )
+        else:
+            cases = (
+                (request(locals_[0], sources[0], patterns[0]), False, 0, "old local MAC"),
+                (request(local, sources[3], patterns[0]), True, 0, "new local MAC, source four"),
+                (request(local, sources[0], patterns[2]), True, -15_000, "new local MAC, source one"),
+            )
+        words, preload = manchester_receive_upload(64, local_mac=local)
+        assert len(words) == 256 and len(preload) == 64
+        dut.uio_in.value = 0
+        await host.reset()
+        await host.start(words, data=preload, extended=True)
+        await ClockCycles(dut.clk, 24, rising=False)
+        assert int(dut.uio_oe.value) == ready_mask
+
+        for incoming, valid, drift, name in cases:
+            await Timer(3_000, unit="ps")
+            await drive_manchester_bits(dut, ethernet_wire_bits(prefix + incoming), drift, jitter)
+            received_ps = int(get_sim_time(unit="ps"))
+            assert int(dut.uio_out.value) & sfd_mask
+            assert not int(dut.uio_out.value) & done_mask
+            feedback_seen = False
+            for _ in range(64 * 8 * 1000 + 256):
+                await FallingEdge(dut.clk)
+                enables, levels = int(dut.uio_oe.value), int(dut.uio_out.value)
+                if enables & ETHERNET_CRC_FEEDBACK == ETHERNET_CRC_FEEDBACK and not feedback_seen:
+                    assert levels & ETHERNET_CRC_FEEDBACK == 1 << ETHERNET_CRC_ONE
+                    dut.uio_in.value = levels & ETHERNET_CRC_FEEDBACK
+                    feedback_seen = True
+                if enables & tx_mask:
+                    assert valid, f"{name} unexpectedly triggered a reply"
+                    assert enables == status_mask | ETHERNET_CRC_FEEDBACK | tx_mask
+                    assert feedback_seen and levels & crc_ok_mask and not levels & done_mask
+                    break
+                if levels & done_mask:
+                    assert not valid, f"{name} completed without a reply"
+                    assert enables == status_mask and not levels & crc_ok_mask
+                    break
+            else:
+                raise AssertionError(f"Configurable MAC responder timed out on {name}")
+
+            latency_us = (int(get_sim_time(unit="ps")) - received_ps) / 1_000_000
+            if valid:
+                body = incoming[6:12] + local + incoming[12:60]
+                reply = body + crc32(body).to_bytes(4, "little")
+                wire, elapsed = await check_manchester_tx(
+                    dut, prefix + reply, held_mask=status_mask | ETHERNET_CRC_FEEDBACK,
+                    final_mask=status_mask)
+                assert wire[8:14] == incoming[6:12] and wire[14:20] == local
+                assert crc32(wire[8:]) == 0x2144DF1C
+                assert elapsed == 72 * 8 * 6 * 16_666
+                assert int(dut.uio_out.value) & done_mask
+            else:
+                assert feedback_seen == name.startswith("corrupt")
+            dut.uio_in.value = 0
+            await ClockCycles(dut.clk, 32, rising=False)
+            assert int(dut.uio_oe.value) == status_mask
+            assert int(dut.uio_out.value) & done_mask and not int(dut.uio_out.value) & sfd_mask
+            dut._log.info("MAC %s: %s %s after %.2f us", local.hex(":"), name,
+                          "replied" if valid else "rejected", latency_us)
+
+
 @cocotb.test()
 async def test_hardware_timed_receive_60mhz(dut):
     host = LoaderHost(dut, clock_ps=16_666)
@@ -2327,9 +3051,9 @@ async def test_hardware_usb_nrzi_framed_setup_ack_60mhz(dut):
         dut._log.info("Buffered SETUP (%s): ACK turnaround %.1f ns", name, turnaround_ps / 1000)
 
 
-async def check_buffered_descriptor_reply(dut, timing, expected):
+async def check_buffered_descriptor_reply(dut, timing, expected, *, completion_mask=1 << BUFFERED_DESCRIPTOR_COMPLETE):
     clock_ps, bit_clocks = 16_666, 40
-    complete = 1 << BUFFERED_DESCRIPTOR_COMPLETE
+    complete = completion_mask
     for _ in range(260):
         await FallingEdge(dut.clk)
         if int(dut.uio_oe.value) & 3:
@@ -2492,6 +3216,236 @@ async def test_hardware_usb_nrzi_framed_set_address_and_both_descriptors_60mhz(d
     for address, drift, order in ((5, 0, (1, 2)), (42, -15_000, (2, 1)), (113, 15_000, (1, 1, 2))):
         await run_buffered_get_descriptor(dut, host, address, 18, drift, set_address_first=True,
                                           descriptor_types=order)
+
+
+
+class BufferedControlHost:
+    """Drive the compact control responder through uploaded firmware and USB pins."""
+
+    def __init__(self, dut, drift=0):
+        self.dut = dut
+        self.host = LoaderHost(dut, clock_ps=16_666)
+        self.drift = drift
+        self.address = 0
+
+    async def start(self):
+        await self.host.reset()
+        self.dut.uio_in.value = 1
+        program, data = buffered_control_program()
+        assert len(program) <= 256 and len(data) + 10 <= 64
+        await self.host.start(program, data=data, extended=True)
+        await ClockCycles(self.dut.clk, 12, rising=False)
+        assert int(self.dut.uio_out.value) & 16
+
+    async def send(self, packet, *, corrupt=False):
+        await Timer(803, unit="ns")
+        if corrupt:
+            packet = packet[:-1] + bytes([packet[-1] ^ 0x40])
+        _, levels = usb_host_waveform(packet)
+        return await send_buffered_usb_symbols(self.dut, levels + [0, 0, 1], self.drift)
+
+    async def token(self, pid, address=None):
+        return await self.send(endpoint_zero_token(pid, self.address if address is None else address))
+
+    async def reply(self, end, pid, payload=b""):
+        await check_buffered_descriptor_reply(self.dut, end, ReceivedPacket(pid,payload), completion_mask=0)
+
+    async def setup(self, request):
+        await self.token(0x2D)
+        end = await self.send(bytes.fromhex("80c3") + request + _crc16(request))
+        await self.reply(end, "ACK")
+
+    async def status_in(self, *, ack=True):
+        end = await self.token(0x69)
+        await self.reply(end, "DATA1")
+        if ack:
+            await self.send(bytes.fromhex("80d2"))
+
+    async def write(self, request):
+        await self.setup(request)
+        await self.status_in()
+
+    async def status_out(self):
+        await self.token(0xE1)
+        end = await self.send(bytes.fromhex("804b0000"))
+        await self.reply(end, "ACK")
+
+    async def read(self, request, expected):
+        await self.setup(request)
+        for i in range(0,len(expected),8):
+            end = await self.token(0x69)
+            await self.reply(end, "DATA0" if i % 16 else "DATA1", expected[i:i+8])
+            await self.send(bytes.fromhex("80d2"))
+        await self.status_out()
+
+    async def assign(self, address=5):
+        await self.write(bytes((0,5,address,0,0,0,0,0)))
+        self.address = address
+        assert int(self.dut.uio_out.value) & 32
+
+    async def configure(self, value=1):
+        await self.write(bytes((0,9,value,0,0,0,0,0)))
+        assert bool(int(self.dut.uio_out.value) & 64) == bool(value)
+
+    async def silence(self, clocks=320):
+        for _ in range(clocks):
+            await FallingEdge(self.dut.clk)
+            assert int(self.dut.uio_oe.value) & 3 == 0
+
+
+@cocotb.test()
+async def test_usb_buffered_final_01_set_configuration(dut):
+    host = BufferedControlHost(dut)
+    await host.start()
+    await host.assign()
+    await host.setup(bytes.fromhex("0009010000000000"))
+    await host.status_in(ack=False)
+    assert not int(dut.uio_out.value) & 64
+    await host.silence(700)
+    await host.status_in()
+    assert int(dut.uio_out.value) & 64
+
+
+@cocotb.test()
+async def test_usb_buffered_final_02_get_configuration(dut):
+    host = BufferedControlHost(dut)
+    await host.start(); await host.assign()
+    await host.read(bytes.fromhex("8008000000000100"), b"\0")
+    await host.configure()
+    await host.read(bytes.fromhex("8008000000000100"), b"\1")
+    await host.configure(0)
+    await host.read(bytes.fromhex("8008000000000100"), b"\0")
+
+
+@cocotb.test()
+async def test_usb_buffered_final_03_device_status(dut):
+    host = BufferedControlHost(dut)
+    await host.start(); await host.assign(); await host.configure()
+    await host.read(bytes.fromhex("8000000000000200"), b"\0\0")
+
+
+@cocotb.test()
+async def test_usb_buffered_final_04_get_interface(dut):
+    host = BufferedControlHost(dut)
+    await host.start(); await host.assign(); await host.configure()
+    await host.read(bytes.fromhex("810a000000000100"), b"\0")
+
+
+@cocotb.test()
+async def test_usb_buffered_final_05_set_interface(dut):
+    host = BufferedControlHost(dut)
+    await host.start(); await host.assign(); await host.configure()
+    await host.write(bytes.fromhex("010b000000000000"))
+    await host.read(bytes.fromhex("810a000000000100"), b"\0")
+
+
+@cocotb.test()
+async def test_usb_buffered_final_06_interface_status(dut):
+    host = BufferedControlHost(dut)
+    await host.start(); await host.assign(); await host.configure()
+    await host.read(bytes.fromhex("8100000000000200"), b"\0\0")
+
+
+@cocotb.test()
+async def test_usb_buffered_final_07_endpoint_status(dut):
+    host = BufferedControlHost(dut)
+    await host.start(); await host.assign(); await host.configure()
+    await host.read(bytes.fromhex("8200000000000200"), b"\0\0")
+
+
+BUFFERED_DESCRIPTOR_FIXTURES = {
+    1: bytes.fromhex("1201000100000008 0601000100000008 0601"),
+    2: bytes.fromhex("0902120001010080 010904000000ff02 1000"),
+}
+
+
+async def buffered_descriptor_read(host, kind, length):
+    request = bytes((0x80,6,0,kind,0,0)) + length.to_bytes(2,"little")
+    await host.read(request, BUFFERED_DESCRIPTOR_FIXTURES[kind][:length])
+
+
+@cocotb.test()
+async def test_usb_buffered_final_08_variable_descriptor_lengths(dut):
+    host = BufferedControlHost(dut)
+    await host.start()
+    await buffered_descriptor_read(host,1,8)
+    await host.assign()
+    for kind,length in ((2,9),(1,18),(2,64),(1,1),(2,256)):
+        await buffered_descriptor_read(host,kind,length)
+
+
+@cocotb.test()
+async def test_usb_buffered_final_09_invalid_requests(dut):
+    host = BufferedControlHost(dut)
+    await host.start(); await host.assign(); await host.configure()
+    await host.token(0x69,address=42)
+    await host.silence()
+    for unsupported in ("8006000300000400", "8006010100000800", "810a000001000100",
+                        "8108000000000100", "010b010000000000", "0009010100000000"):
+        # Unknown descriptor type/index, interface, recipient, alternate setting and config value.
+        await host.setup(bytes.fromhex(unsupported))
+        end = await host.token(0x69)
+        await host.reply(end,"STALL")
+    await host.token(0x2D)
+    request = bytes.fromhex("0009000000000000")
+    await host.send(bytes.fromhex("80c3") + request + _crc16(request),corrupt=True)
+    await host.silence()
+    assert int(dut.uio_out.value) & 64
+    await host.read(bytes.fromhex("8008000000000100"), b"\1")
+
+
+@cocotb.test()
+async def test_usb_buffered_final_10_retransmissions(dut):
+    host = BufferedControlHost(dut)
+    await host.start(); await host.assign()
+    await host.setup(bytes.fromhex("8006000100001200"))
+    expected = BUFFERED_DESCRIPTOR_FIXTURES[1]
+    end = await host.token(0x69); await host.reply(end,"DATA1",expected[:8])
+    await host.silence(700)
+    end = await host.token(0x69); await host.reply(end,"DATA1",expected[:8])
+    await host.send(bytes.fromhex("80d2"))
+    for start,pid in ((8,"DATA0"),(16,"DATA1")):
+        end = await host.token(0x69); await host.reply(end,pid,expected[start:start+8])
+        await host.send(bytes.fromhex("80d2"))
+    await host.status_out()
+    await host.status_out()  # Duplicate zero-length OUT after the device ACK is lost.
+    await host.configure()
+
+
+@cocotb.test()
+async def test_usb_buffered_final_11_bus_reset(dut):
+    host = BufferedControlHost(dut)
+    await host.start(); await host.assign(); await host.configure()
+    await Timer(1000,unit="ns")
+    dut.uio_in.value = 0
+    await Timer(10,unit="ms")
+    assert int(dut.uio_out.value) & 96 == 0
+    dut.uio_in.value = 1
+    host.address = 0
+    await Timer(1000,unit="ns")
+    await buffered_descriptor_read(host,1,8)
+    await host.assign(42); await host.configure()
+    await host.read(bytes.fromhex("8008000000000100"),b"\1")
+
+
+@cocotb.test()
+async def test_usb_buffered_final_12_end_to_end_stress(dut):
+    host = BufferedControlHost(dut)
+    await host.start()
+    await buffered_descriptor_read(host,1,8)
+    await host.assign(113)
+    host.drift = -15_000
+    await buffered_descriptor_read(host,2,9)
+    await buffered_descriptor_read(host,2,18)
+    host.drift = 15_000
+    await buffered_descriptor_read(host,1,18)
+    await host.configure()
+    for request,expected in (("8200000000000200",b"\0\0"),("8008000000000100",b"\1"),
+                             ("810a000000000100",b"\0"),("8000000000000200",b"\0\0"),
+                             ("8100000000000200",b"\0\0")):
+        await host.read(bytes.fromhex(request),expected)
+    await host.write(bytes.fromhex("010b000000000000"))
+    await host.read(bytes.fromhex("810a000000000100"),b"\0")
 
 
 @cocotb.test()

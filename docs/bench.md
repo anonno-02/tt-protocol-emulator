@@ -1,8 +1,8 @@
 # Demos and bench guide
 
-[Project overview](../README.md) · [Instruction reference](isa.md) · [Verification](../test/README.md) · [USB simulation guide](usb.md)
+[Project overview](../README.md) · [Instruction reference](isa.md) · [Verification](../test/README.md) · [USB simulation guide](usb.md) · [Ethernet simulation guide](ethernet.md)
 
-The demos below have been verified in digital simulation. Physical board and Arduino bench checks are pending. The included MicroPython loader sets the project clock to 20 MHz. The 60 MHz SWD, hardware-burst SPI, and buffered USB results use a separate simulation clock.
+The demos below have been verified in digital simulation. Physical board and Arduino bench checks are pending. The included MicroPython loader sets the project clock to 20 MHz. The 60 MHz SWD, hardware-burst SPI, buffered USB and Ethernet results use a separate simulation clock.
 
 ## Generate an upload file
 
@@ -20,6 +20,8 @@ python test/spi_program.py 0x96,0xA7 0x35,0xC2 --mode 3 > spi_packet.nibbles
 python test/spi_program.py 0x96,0x00,0xA7 0x35,0xFF,0xC2 --mode 3 --core-mhz 60 --hardware-burst > spi_burst.nibbles
 python test/swd_program.py > swd_idcode.nibbles
 python test/ps2_program.py 0x1C 0xF0 0x1C > ps2.nibbles
+python test/usb_ls_buffered_control_program.py > usb_control.nibbles
+python test/ethernet_program.py --receive 64 --local-mac 02:13:57:9b:df:24 > ethernet_mac.nibbles
 ```
 
 In Windows PowerShell, specify ASCII output so the MicroPython loader can read the file.
@@ -42,7 +44,13 @@ py -3 test/tmp117_program.py --scenario examples/fan_cycle.toml | Set-Content -E
 | PS/2 keyboard transmitter | 92 | 36 |
 | [Buffered transmit example](isa.md#assemble-a-program) | 6 | 122 |
 
-The SWD IDCODE responder uses **20 of 256 instruction slots** and **37 buffer bytes** in an extended upload. [Low-speed USB generators and instruction budgets](usb.md#generate-an-upload-file)
+| Extended upload at 60 MHz | Instruction words | Buffer bytes |
+| --- | ---: | ---: |
+| SWD IDCODE responder | 20 | 37 |
+| [USB control responder](usb.md#reusable-endpoint-zero-control-responder) | 256 | 60 |
+| [Ethernet configurable MAC responder](ethernet.md#ethernet-configurable-mac-responder) | 256 | 64 |
+
+The USB and Ethernet programs require suitable electrical interfaces and a 60 MHz core clock for physical evaluation. Their current simulation procedures and digital pin assignments are in the linked guides.
 
 ## Wire the demo
 

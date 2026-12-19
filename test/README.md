@@ -1,6 +1,19 @@
 # Verification
 
-[Project overview](../README.md) · [Instruction reference](../docs/isa.md) · [Demo and bench guide](../docs/bench.md) · [USB simulation guide](../docs/usb.md)
+[Project overview](../README.md) · [Instruction reference](../docs/isa.md) · [Demo and bench guide](../docs/bench.md) · [USB simulation guide](../docs/usb.md) · [Ethernet simulation guide](../docs/ethernet.md)
+
+## Current verification status
+
+| Check | Result |
+| --- | --- |
+| Flip-flop RTL regression | 87/87 passed |
+| SRAM RTL regression | 87/87 passed |
+| Assembler | 3/3 passed |
+| Frozen SRAM layout at 60 MHz | GDS and precheck passed; see [corner results](#framed-buffered-rtl-freeze-at-60-mhz) |
+| GitHub gate-level regression at `67b8492` | 65/65 passed |
+| Physical bench | Pending |
+
+The 87-test results come from local RTL simulation of the latest USB and Ethernet upload programs. The published gate-level run covers the earlier 65-test revision.
 
 ## Run the suite
 
@@ -67,6 +80,46 @@ The cocotb tests exercise the top level through the same loader and programmable
 
 The [framed buffered RTL manifest](rtl-framed-buffered-freeze.sha256) identifies the current 60 MHz SRAM freeze. The [earlier manifest](rtl-freeze.sha256) records the RTL used to demonstrate PS/2 as a firmware-only addition.
 
+### Ethernet checkpoints
+
+All ten checkpoints run at a 60 MHz core clock and 10 Mbit/s line rate. The uploaded programs use the frozen RTL and pass with both instruction-memory implementations.
+
+| Test in `test.py` | Coverage |
+| --- | --- |
+| `test_ethernet_manchester_tx_60mhz` | All byte values, exact half-bit timing, buffer boundary |
+| `test_ethernet_manchester_rx_recovery_60mhz` | Raw receive, clock recovery, drift and jitter |
+| `test_ethernet_manchester_preamble_sfd_60mhz` | Qualified preamble, SFD, rejected candidates and rearming |
+| `test_ethernet_crc32_generate_60mhz` | Independent CRC-32 known answers and buffer boundary |
+| `test_ethernet_crc32_fcs_validation_60mhz` | Valid and corrupted minimum-size frames |
+| `test_ethernet_full_frame_tx_60mhz` | Full 72-byte wire stream, continuous timing and generated FCS |
+| `test_ethernet_frame_responder_60mhz` | FCS validation, fixed reply and turnaround |
+| `test_ethernet_repeated_dynamic_responder_60mhz` | Repeated commands, MAC checks and rejection |
+| `test_ethernet_arbitrary_fcs_responder_60mhz` | Arbitrary payload, optional edits and on-chip reply FCS |
+| `test_ethernet_configurable_mac_responder_60mhz` | Configured local MAC, arbitrary peer, repeated accepted and rejected frames |
+
+[Ethernet program catalog, upload commands, pin assignments and measured results](../docs/ethernet.md)
+
+### Buffered control responder checkpoints
+
+Each of the following cocotb tests uploads the same 256-word firmware from `usb_ls_buffered_control_program.py` and exercises it at a 60 MHz core clock. The tests run through the normal nibble loader and digital USB pins.
+
+| Test suffix (`test_usb_buffered_final_…`) | Verification |
+| --- | --- |
+| `01_set_configuration` | Selection commits only after a valid status ACK, including a lost-ACK retry. |
+| `02_get_configuration` | Returns 0, then 1 after selection, then 0 after deconfiguration. |
+| `03_device_status` | Returns `0000` for the device. |
+| `04_get_interface` | Returns alternate setting 0. |
+| `05_set_interface` | Completes alternate setting 0 and checks readback. |
+| `06_interface_status` | Returns `0000` for interface 0. |
+| `07_endpoint_status` | Returns `0000` for endpoint zero. |
+| `08_variable_descriptor_lengths` | Reads at address zero and the assigned address with lengths 1, 8, 9, 18, 64 and 256. |
+| `09_invalid_requests` | Checks silence for a foreign address and corrupt CRC, STALL for several unsupported requests, and retained configuration. |
+| `10_retransmissions` | Retransmits the same DATA1 payload after a missing ACK and ACKs a repeated zero-length OUT status. |
+| `11_bus_reset` | A 10 ms SE0 interval while idle resets address/configuration and permits another enumeration without reload. |
+| `12_end_to_end_stress` | Repeated descriptor requests, configuration and status requests at nominal and ±1.5% host rate with edge jitter. |
+
+The individual checkpoint runs checked 169 responses with turnaround between 1.80 and 3.75 µs. To reproduce these tests, set `COCOTB_TEST_FILTER='test_usb_buffered_final_.*'` with the existing Make or Python runner. The HDL hashes remain those in the frozen manifest. [Protocol scope and limitations](../docs/usb.md#reusable-endpoint-zero-control-responder)
+
 ## Layout and gate-level checks
 
 The [GDS workflow](../.github/workflows/gds.yaml) runs a full **60 MHz SRAM** build on pushes to `main` for the `ihp-sg13cmos5l` PDK. A full run generates the submission artifact, runs Tiny Tapeout precheck and gate-level simulation, and deploys the viewer on `main`. The [docs workflow](../.github/workflows/docs.yaml) builds the datasheet PDF.
@@ -93,7 +146,7 @@ python -m cocotb_tools.check_results results.xml
 
 ## Recorded results
 
-The local suite passed all 65 RTL tests with each instruction-memory implementation and all 3 assembler tests. It covers indexed buffer access, the extended upload boundary, and the USB sequence through endpoint 0 GET_STATUS at 20 MHz, plus SPI, external-clock exchange, timed TX and RX, framed buffered USB SET_ADDRESS and both descriptor reads, and SWD IDCODE at 60 MHz.
+The [current verification status](#current-verification-status) summarizes the latest local and published regression results. The following sections record the earlier hardening checkpoints, culminating in the 60 MHz framed buffered freeze.
 
 Commit `4a01ca3` generated an IHP CMOS5L GDS for the 256-word SRAM design at 60 MHz. Post-route STA had +3.7366 ns worst setup slack, +0.1232 ns worst hold slack, and zero total negative slack across all three corners. The timing report recorded up to four maximum-slew violations per corner. OpenROAD confirmed both SRAM supply nets connected, LVS passed, and Tiny Tapeout precheck passed. The netlist passed all 36 gate-level tests in that commit with 20 MHz stimulus. [Build and timing reports](https://github.com/anonno-02/tt-protocol-emulator/actions/runs/49535991884) · [Precheck](https://github.com/anonno-02/tt-protocol-emulator/actions/runs/49535991884/job/152524201329) · [Gate-level tests](https://github.com/anonno-02/tt-protocol-emulator/actions/runs/49535991884/job/152524201425)
 
@@ -151,6 +204,8 @@ The framed buffered RTL is frozen at commit `9b23dc76`. The [SHA-256 manifest](r
 | Slow | +0.4200 | +0.6239 | 0.0717 | 0.0779 | 0.0723 | 0.0729 | 0.0712 | 0 |
 
 The freeze uses the setup, hold, slew, and Tiny Tapeout precheck results. The STA reports also record 74 maximum-fanout violations and one maximum-capacitance violation per corner, with the same counts as the previous run.
+
+The subsequent firmware-only revision `67b8492` passed all 65 GitHub gate-level tests on the frozen SRAM netlist. [Gate-level job](https://github.com/anonno-02/tt-protocol-emulator/actions/runs/50103194721/job/154493006173)
 
 ### Earlier baseline
 
