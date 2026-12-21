@@ -2,15 +2,22 @@
 # SPDX-License-Identifier: Apache-2.0
 
 from pathlib import Path
+from random import Random
 from zlib import crc32
 
 import cocotb
 from cocotb.clock import Clock
-from cocotb.triggers import ClockCycles, FallingEdge, Timer
+from cocotb.triggers import ClockCycles, FallingEdge, Timer, with_timeout
 from cocotb.utils import get_sim_time
 
 from assembler import Assembler
 from burst_program import burst_transfer, configure_burst
+from can_program import (
+    CAN_ARB_LOST, CAN_DONE, CAN_ERROR, CAN_ONE, CAN_READBACK, CAN_READY, CAN_RX, CAN_TX, CAN_VALID,
+    CAPTURE_BYTES, CRC_FEEDBACK as CAN_CRC_FEEDBACK, READBACK_CLOCKS, RX_RESULT_BYTES,
+    can_receive, can_receive_active, can_receive_checked, can_transmit, can_transmit_active, can_transmit_encoded,
+    decode_capture, standard_frame_bits, stuff_bits as can_stuff_bits,
+)
 from ethernet_program import (
     CRC_FEEDBACK_MASK as ETHERNET_CRC_FEEDBACK, CRC_OK as ETHERNET_CRC_OK,
     CRC_ONE as ETHERNET_CRC_ONE,
@@ -23,6 +30,9 @@ from ethernet_program import (
     crc32_generate_upload, ethernet_frame_upload, manchester_receive_upload, manchester_upload,
 )
 from i2c_program import address_ack, tmp117_id
+from jtag_program import jtag_tap
+from onewire_program import (CRC_FEEDBACK as ONEWIRE_CRC_FEEDBACK, DQ as ONEWIRE_DQ,
+                             SELECTED as ONEWIRE_SELECTED, ds18b20_rom, ds18b20_sensor)
 from ps2_program import CLOCK as PS2_CLOCK, DATA as PS2_DATA, ps2_keyboard
 from spi_program import (
     CS_N, HALF_BIT_CLOCKS, MATCH, MAX_PACKET_BYTES, MISO, MOSI, RECORD_BYTES, SCK, SPI_HZ,
@@ -1889,6 +1899,571 @@ async def test_hardware_timed_serial_burst_60mhz(dut):
     assert int(dut.uio_oe.value) == 0, "Burst resumed after reset"
 
 
+def decode_can_frame(wire, *, ack=1):
+    """Decode wire bits independently of the upload generator, including the CRC."""
+    position = 0
+    previous, run = None, 0
+    decoded = []
+    protected_length = 19  # Decode the header before determining the DLC.
+    while len(decoded) < protected_length:
+        bit = wire[position]
+        position += 1
+        decoded.append(bit)
+        run = run + 1 if bit == previous else 1
+        previous = bit
+        if run == 5:
+            previous = wire[position]
+            position += 1
+            assert previous != bit, "Missing complementary stuff bit"
+            run = 1
+        if len(decoded) == 19:
+            dlc = int("".join(map(str, decoded[15:19])), 2)
+            assert dlc <= 8
+            protected_length = 19 + 8 * dlc + 15
+
+    # Polynomial long division checks the transmitted CRC and data together.
+    # Include the implicit x^15 coefficient in the divisor.
+    remainder = int("".join(map(str, decoded)), 2)
+    while remainder.bit_length() > 15:
+        remainder ^= 0xC599 << (remainder.bit_length() - 16)
+    assert remainder == 0, "CAN CRC-15 remainder is nonzero"
+    assert decoded[0] == 0 and decoded[12:15] == [0, 0, 0]
+    identifier = int("".join(map(str, decoded[1:12])), 2)
+    payload = bytes(int("".join(map(str, decoded[index:index + 8])), 2)
+                    for index in range(19, protected_length - 15, 8))
+    # TXD has a recessive ACK slot. A bus capture can contain a dominant ACK.
+    # The other trailing bits plus intermission and padding are recessive.
+    frame_length = position + 13
+    assert len(wire) == (frame_length + 7) // 8 * 8
+    assert wire[position:position + 2] == [1, ack]
+    assert all(wire[position + 2:]), "Dominant bit in the fixed-form trailer"
+    return identifier, payload, frame_length, position - protected_length
+
+
+async def check_can_tx(dut, host, identifier, payload, bitrate, bit_clocks, *, encoded=False):
+    tx_mask = 1 << CAN_TX
+    done_mask = 1 << CAN_DONE
+    transmit = can_transmit_encoded if encoded else can_transmit
+    words, data = transmit(identifier, payload, bitrate=bitrate)
+    assert len(words) <= 256 and len(data) <= 64
+    await host.reset()
+    dut.uio_in.value = (1 << CAN_RX) | ((1 << CAN_ONE) if encoded else 0)
+    await host.start(words, data=data, extended=True)
+
+    # Observe a complete recessive idle before the first dominant SOF.
+    idle_clocks = 0
+    feedback_seen = False
+    for _ in range(12 * bit_clocks + (25_000 if encoded else 0)):
+        pins = int(dut.uio_oe.value)
+        if encoded and pins == tx_mask | CAN_CRC_FEEDBACK:
+            feedback_seen = True
+            assert int(dut.uio_out.value) & CAN_CRC_FEEDBACK == 1 << CAN_ONE
+        else:
+            assert pins in (0, tx_mask)
+        if pins:
+            if not (int(dut.uio_out.value) & tx_mask):
+                break
+            idle_clocks += 1
+        await FallingEdge(dut.clk)
+    else:
+        raise AssertionError("CAN SOF did not start")
+    assert idle_clocks >= 11 * bit_clocks
+    assert feedback_seen == encoded
+
+    start_ps = int(get_sim_time(unit="ps"))
+    wire = []
+    for _ in range((CAPTURE_BYTES if encoded else len(data)) * 8):
+        bit = int(bool(int(dut.uio_out.value) & tx_mask))
+        wire.append(bit)
+        for _ in range(bit_clocks):
+            assert int(dut.uio_oe.value) == tx_mask
+            assert int(bool(int(dut.uio_out.value) & tx_mask)) == bit, "TXD changed inside a CAN bit"
+            await FallingEdge(dut.clk)
+    duration_ps = int(get_sim_time(unit="ps")) - start_ps
+    assert duration_ps == len(wire) * bit_clocks * 16_666
+    if encoded:
+        expected = standard_frame_bits(identifier, payload)
+        assert wire == expected + [1] * (len(wire) - len(expected))
+        wire = wire[:(len(expected) + 7) // 8 * 8]
+    received_id, received_payload, frame_bits, stuff_count = decode_can_frame(wire)
+    assert (received_id, received_payload) == (identifier, payload)
+
+    # DONE follows the whole-byte timed burst and TXD holds recessive.
+    for _ in range(4):
+        assert int(dut.uio_out.value) & tx_mask
+        assert int(dut.uio_oe.value) in (tx_mask, tx_mask | done_mask)
+        if int(dut.uio_out.value) & done_mask:
+            assert int(dut.uio_oe.value) == tx_mask | done_mask
+            break
+        await FallingEdge(dut.clk)
+    else:
+        raise AssertionError("CAN TX did not complete")
+    await ClockCycles(dut.clk, bit_clocks * 3, rising=False)
+    assert int(dut.uio_out.value) & (tx_mask | done_mask) == tx_mask | done_mask
+    assert int(dut.uio_oe.value) == tx_mask | done_mask
+    dut._log.info(
+        "CAN %d bps ID %#05x DLC %d: %d bits incl. intermission, %d stuff bits, "
+        "%d buffer bytes, %d clocks/bit", bitrate, identifier, len(payload),
+        frame_bits, stuff_count, len(data), bit_clocks,
+    )
+
+
+async def can_tx_fixtures(dut, bitrate, bit_clocks):
+    host = LoaderHost(dut, clock_ps=16_666)
+    rng = Random(0xCA11)
+    fixtures = [
+        (0, b""),
+        (0x009, b""),  # CRC ending in five zeros, requiring a final stuff bit.
+        (0x7FF, bytes([0xFF]) * 8),
+        (0, bytes(8)),
+        (0x078, bytes([0x3C]) * 8),  # 17-byte packed buffer boundary.
+        (0x123, b"\x55\xAA"),
+    ]
+    fixtures.extend((rng.randrange(0x800), rng.randbytes(length)) for length in range(1, 9))
+    for identifier, payload in fixtures:
+        await check_can_tx(dut, host, identifier, payload, bitrate, bit_clocks)
+
+
+@cocotb.test()
+async def test_can_standard_tx_500kbps(dut):
+    await can_tx_fixtures(dut, 500_000, 120)
+
+
+@cocotb.test()
+async def test_can_standard_tx_1mbps(dut):
+    await can_tx_fixtures(dut, 1_000_000, 60)
+
+
+async def can_wait_ready(dut, bit_clocks):
+    ready = 1 << CAN_READY
+    done = 1 << CAN_DONE
+    for _ in range(12 * bit_clocks):
+        assert not int(dut.uio_out.value) & done
+        if int(dut.uio_out.value) & ready:
+            assert int(dut.uio_oe.value) & ready
+            return
+        await FallingEdge(dut.clk)
+    raise AssertionError("CAN receiver did not qualify idle")
+
+
+async def can_send_wire(dut, wire, bit_ps, phase_ps, ppm, jitter_ps, *, feedback=0):
+    """Drive an asynchronous RXD stream with deterministic edge jitter."""
+    rng = Random(0xCA12)
+    period_ps = bit_ps * (1_000_000 + ppm) // 1_000_000
+    await Timer(phase_ps, unit="ps")
+    previous_offset = 0
+    for bit in wire:
+        dut.uio_in.value = (bit << CAN_RX) | feedback
+        offset = rng.randint(-jitter_ps, jitter_ps)
+        await Timer(period_ps + offset - previous_offset, unit="ps")
+        previous_offset = offset
+    dut.uio_in.value = (1 << CAN_RX) | feedback
+
+
+async def can_read_capture(dut, bit_clocks, *, checked=False):
+    tx = 1 << CAN_TX
+    ready = 1 << CAN_READY
+    done = 1 << CAN_DONE
+    readback = 1 << CAN_READBACK
+    enables = tx | ready | done | readback
+    if checked:
+        enables |= 1 << CAN_VALID
+    active_enables = enables | CAN_CRC_FEEDBACK if checked else enables
+    timeout_clocks = 140 * bit_clocks + (25_000 if checked else 0)
+    while not int(dut.uio_out.value) & done:
+        await with_timeout(dut.uio_out.value_change, timeout_clocks * 16_666, "ps")
+        await FallingEdge(dut.clk)
+        assert int(dut.uio_oe.value) in (enables, active_enables), "CAN RX drove an input or unused pin"
+        assert int(dut.uio_out.value) & tx, "Passive receiver drove dominant TXD"
+        if checked and int(dut.uio_oe.value) == active_enables:
+            assert int(dut.uio_out.value) & CAN_CRC_FEEDBACK == 1 << CAN_ONE
+    done_ps = int(get_sim_time(unit="ps"))
+    assert not int(dut.uio_out.value) & ready
+    # The first readback bit begins at the next core clock after DONE.
+    if checked:
+        await ClockCycles(dut.clk, 2, rising=False)
+    else:
+        await FallingEdge(dut.clk)
+    bits = []
+    for _ in range((RX_RESULT_BYTES if checked else CAPTURE_BYTES) * 8):
+        bit = int(bool(int(dut.uio_out.value) & readback))
+        bits.append(bit)
+        for _ in range(READBACK_CLOCKS):
+            assert int(dut.uio_oe.value) == enables
+            assert int(dut.uio_out.value) & (tx | done) == tx | done
+            assert int(bool(int(dut.uio_out.value) & readback)) == bit
+            await FallingEdge(dut.clk)
+    assert int(dut.uio_out.value) & readback
+    return bits, done_ps
+
+
+async def can_rx_fixtures(dut, bitrate, bit_clocks):
+    host = LoaderHost(dut, clock_ps=16_666)
+    bit_ps = bit_clocks * 16_666
+    rx = 1 << CAN_RX
+    ready = 1 << CAN_READY
+    done = 1 << CAN_DONE
+    words, data = can_receive(bitrate=bitrate)
+    assert len(words) <= 256 and not data
+
+    rng = Random(0xCA13)
+    fixtures = [
+        (0, b"", 0, 0, 1),
+        (0x009, b"", 0, 0, 0),  # Final stuff bit, acknowledged on the bus.
+        (0x123, b"\x55\xAA", 0, 0, 0),
+        (0x078, bytes([0x3C]) * 8, -2000, 20_000, 0),
+        (0x7FF, bytes([0xFF]) * 8, 2000, 20_000, 1),
+        (0, bytes(8), 0, 20_000, 0),
+    ]
+    fixtures.extend((rng.randrange(0x800), rng.randbytes(length), 0, 0, length & 1)
+                    for length in range(1, 9))
+    for index, (identifier, payload, ppm, jitter, ack) in enumerate(fixtures):
+        dut.uio_in.value = 0
+        await host.reset()
+        await host.start(words, data=data, extended=True)
+        if index == 0:
+            # Neither a stuck-dominant bus nor a short recessive gap arms RX.
+            await Timer(13 * bit_ps, unit="ps")
+            assert not int(dut.uio_out.value) & (ready | done)
+            dut.uio_in.value = rx
+            await Timer(8 * bit_ps, unit="ps")
+            assert not int(dut.uio_out.value) & (ready | done)
+            dut.uio_in.value = 0
+            await Timer(bit_ps, unit="ps")
+        dut.uio_in.value = rx
+        await Timer(10 * bit_ps, unit="ps")
+        assert not int(dut.uio_out.value) & (ready | done)
+        await can_wait_ready(dut, bit_clocks)
+
+        if index == 0:
+            # A narrow dominant spike after READY must rearm without capturing.
+            dut.uio_in.value = 0
+            await Timer(2 * 16_666, unit="ps")
+            dut.uio_in.value = rx
+            await Timer(bit_ps, unit="ps")
+            assert not int(dut.uio_out.value) & (ready | done)
+            await can_wait_ready(dut, bit_clocks)
+
+        wire = standard_frame_bits(identifier, payload)
+        wire[-12] = ack
+        # A short first frame can be followed immediately after intermission
+        # by another SOF. The raw window contains its prefix as well.
+        incoming = wire
+        if index == 0:
+            incoming = wire + standard_frame_bits(0x321, bytes(range(8)))
+            incoming = incoming[:CAPTURE_BYTES * 8]
+        expected = incoming + [1] * (CAPTURE_BYTES * 8 - len(incoming))
+        phase = (1, 4_167, 8_331, 12_499)[index % 4]
+        sof_ps = int(get_sim_time(unit="ps")) + phase
+        sender = cocotb.start_soon(can_send_wire(dut, incoming, bit_ps, phase, ppm, jitter))
+        captured, done_ps = await can_read_capture(dut, bit_clocks)
+        await sender
+        assert captured == expected, f"Wrong raw CAN capture for ID {identifier:#x}"
+        first_frame = captured[:len(wire)] + [1] * (-len(wire) % 8)
+        assert decode_can_frame(first_frame, ack=ack)[:2] == (identifier, payload)
+        packed = bytes(int("".join(map(str, captured[i:i + 8])), 2)
+                       for i in range(0, len(captured), 8))
+        assert decode_capture(packed) == (identifier, payload, ack == 0)
+        assert 135 * bit_ps < done_ps - sof_ps < 137 * bit_ps
+        dut._log.info(
+            "CAN RX %d bps ID %#05x DLC %d, %d ppm, jitter +/- %d ps, ACK %d: "
+            "%d bits captured in %.3f bit periods", bitrate, identifier,
+            len(payload), ppm, jitter, ack, len(captured), (done_ps - sof_ps) / bit_ps,
+        )
+
+    # An artificial bit stream places the correct levels only within a
+    # 55–72% sampling aperture, proving the fixed cadence across 136 bits.
+    await host.reset()
+    dut.uio_in.value = rx
+    await host.start(words, data=data, extended=True)
+    await can_wait_ready(dut, bit_clocks)
+    pattern = [0] + [rng.getrandbits(1) for _ in range(CAPTURE_BYTES * 8 - 1)]
+
+    async def drive_aperture():
+        await Timer(4_167, unit="ps")
+        dut.uio_in.value = 0
+        await Timer(bit_ps, unit="ps")
+        for bit in pattern[1:]:
+            dut.uio_in.value = (bit ^ 1) << CAN_RX
+            await Timer(bit_ps * 55 // 100, unit="ps")
+            dut.uio_in.value = bit << CAN_RX
+            await Timer(bit_ps * 72 // 100 - bit_ps * 55 // 100, unit="ps")
+            dut.uio_in.value = (bit ^ 1) << CAN_RX
+            await Timer(bit_ps - bit_ps * 72 // 100, unit="ps")
+        dut.uio_in.value = rx
+
+    sender = cocotb.start_soon(drive_aperture())
+    captured, _ = await can_read_capture(dut, bit_clocks)
+    await sender
+    assert captured == pattern, "CAN sampling point escaped the aperture"
+
+
+@cocotb.test()
+async def test_can_standard_rx_500kbps(dut):
+    await can_rx_fixtures(dut, 500_000, 120)
+
+
+@cocotb.test()
+async def test_can_standard_rx_1mbps(dut):
+    await can_rx_fixtures(dut, 1_000_000, 60)
+
+
+def can_protected_fixture(identifier, payload):
+    """Build the unstuffed fixture using polynomial division for its CRC."""
+    body = f"0{identifier:011b}000{len(payload):04b}" + "".join(f"{byte:08b}" for byte in payload)
+    remainder = int(body, 2) << 15
+    while remainder.bit_length() > 15:
+        remainder ^= 0xC599 << (remainder.bit_length() - 16)
+    return [int(bit) for bit in body + f"{remainder:015b}"]
+
+
+async def check_can_checked_rx(dut, host, bitrate, bit_clocks, wire, expected_status,
+                               *, protected=None, ppm=0, jitter_ps=0):
+    feedback = 1 << CAN_ONE
+    bit_ps = bit_clocks * 16_666
+    words, data = can_receive_checked(bitrate=bitrate)
+    assert len(words) <= 256 and len(data) <= 64
+    await host.reset()
+    dut.uio_in.value = (1 << CAN_RX) | feedback
+    await host.start(words, data=data, extended=True)
+    await can_wait_ready(dut, bit_clocks)
+    sof_ps = int(get_sim_time(unit="ps")) + 4_167
+    sender = cocotb.start_soon(can_send_wire(dut, wire, bit_ps, 4_167, ppm, jitter_ps,
+                                              feedback=feedback))
+    bits, done_ps = await can_read_capture(dut, bit_clocks, checked=True)
+    await sender
+    result = bytes(int("".join(map(str, bits[index:index + 8])), 2)
+                   for index in range(0, len(bits), 8))
+    assert result[0] == expected_status, f"CAN on-chip result {result.hex()} expected status {expected_status}"
+    assert bool(int(dut.uio_out.value) & (1 << CAN_VALID)) == (expected_status == 0)
+    assert not int(dut.uio_oe.value) & CAN_CRC_FEEDBACK
+    if protected is not None:
+        packed = [0] * 5 + protected + [0]
+        expected = bytes(int("".join(map(str, packed[index:index + 8])), 2)
+                         for index in range(0, len(packed), 8))
+        assert result[1:1 + len(expected)] == expected
+        assert not any(result[1 + len(expected):]), "Unused decoded bytes must remain zero"
+    dut._log.info("CAN checked RX %d bps status %d, %d wire bits, DONE %.2f us after SOF",
+                  bitrate, expected_status, len(wire), (done_ps - sof_ps) / 1_000_000)
+
+
+async def can_encoded_fixtures(dut, bitrate, bit_clocks):
+    host = LoaderHost(dut, clock_ps=16_666)
+    rng = Random(0xCA15)
+    valid = [(0, b""), (0x009, b""), (0x078, b"\x3C" * 8),
+             (0x7FF, b"\xFF" * 8), (0, bytes(8))]
+    valid.extend((rng.randrange(0x800), rng.randbytes(length)) for length in range(1, 9))
+    for index, (identifier, payload) in enumerate(valid):
+        await check_can_tx(dut, host, identifier, payload, bitrate, bit_clocks, encoded=True)
+        protected = can_protected_fixture(identifier, payload)
+        wire = can_stuff_bits(protected) + [1] * 13
+        wire[-12] = index & 1
+        ppm = (-2000, 2000)[index % 2] if len(payload) == 8 else 0
+        await check_can_checked_rx(dut, host, bitrate, bit_clocks, wire, 0,
+                                   protected=protected, ppm=ppm, jitter_ps=20_000 if ppm else 0)
+
+    # Each corruption preserves the other protocol fields where applicable.
+    protected = can_protected_fixture(0x123, b"\x55\xAA")
+    bad_crc = protected.copy()
+    bad_crc[-1] ^= 1
+    bad_data = protected.copy()
+    bad_data[19] ^= 1
+    bad_stuff = standard_frame_bits(0, b"")
+    assert bad_stuff[5] == 1
+    bad_stuff[5] = 0
+    final_stuff = standard_frame_bits(0x009, b"")
+    assert final_stuff[-14] == 1
+    final_stuff[-14] = 0
+    bad_delimiter = standard_frame_bits(0x123, b"\x55\xAA")
+    bad_delimiter[-13] = 0
+    bad_eof = standard_frame_bits(0x123, b"\x55\xAA")
+    bad_eof[-4] = 0
+    invalid_dlc = protected.copy()
+    invalid_dlc[15:19] = [1, 0, 0, 1]
+    for wire, status in (
+        (can_stuff_bits(bad_crc) + [1] * 13, 2),
+        (can_stuff_bits(bad_data) + [1] * 13, 2),
+        (bad_stuff, 1),
+        (final_stuff, 1),
+        (bad_delimiter, 3),
+        (bad_eof, 3),
+        (can_stuff_bits(invalid_dlc) + [1] * 13, 3),
+    ):
+        await check_can_checked_rx(dut, host, bitrate, bit_clocks, wire, status)
+
+
+@cocotb.test()
+async def test_can_encoded_500kbps(dut):
+    await can_encoded_fixtures(dut, 500_000, 120)
+
+
+@cocotb.test()
+async def test_can_encoded_1mbps(dut):
+    await can_encoded_fixtures(dut, 1_000_000, 60)
+
+
+async def can_active_tx_cases(dut, bitrate, period):
+    host = LoaderHost(dut, clock_ps=16_666)
+    tx, done, lost, error, valid = (1 << pin for pin in
+                                   (CAN_TX, CAN_DONE, CAN_ARB_LOST, CAN_ERROR, CAN_VALID))
+    identifier, payload = 0x523, b"\x55\xAA"
+    wire = standard_frame_bits(identifier, payload)
+    ack_index = len(wire) - 12
+    first_data_one = next(index for index in range(20, ack_index - 1) if wire[index])
+    for case, forced_index in (("success", ack_index), ("lost", 1),
+                               ("bit_error", first_data_one), ("ack_error", None)):
+        words, data = can_transmit_active(identifier, payload, bitrate=bitrate)
+        await host.reset()
+        dut.uio_in.value = 1 << CAN_RX
+        await host.start(words, data=data, extended=True)
+        for _ in range(12 * period):
+            if int(dut.uio_oe.value) & tx and not int(dut.uio_out.value) & tx:
+                break
+            await FallingEdge(dut.clk)
+        else:
+            raise AssertionError("Active CAN transmitter did not start")
+        stop = forced_index if case in ("lost", "bit_error") else ack_index if case == "ack_error" else len(wire) - 1
+        for index in range(stop + 1):
+            bit = wire[index]
+            external = 0 if index == forced_index else 1
+            for _ in range(period):
+                assert bool(int(dut.uio_out.value) & tx) == bool(bit)
+                dut.uio_in.value = (bit & external) << CAN_RX
+                await FallingEdge(dut.clk)
+        if case == "lost":
+            assert int(dut.uio_out.value) & (done | lost | error | valid) == done | lost
+            # A lower-ID peer wins arbitration and finishes its own frame.
+            winner = standard_frame_bits(0x123, b"\x12")
+            for bit in winner[stop + 1:]:
+                dut.uio_in.value = bit << CAN_RX
+                for _ in range(period):
+                    assert int(dut.uio_out.value) & tx
+                    await FallingEdge(dut.clk)
+        elif case in ("bit_error", "ack_error"):
+            for expected, clocks in ((0, 6 * period), (1, 11 * period)):
+                for _ in range(clocks):
+                    assert bool(int(dut.uio_out.value) & tx) == bool(expected)
+                    dut.uio_in.value = expected << CAN_RX
+                    await FallingEdge(dut.clk)
+            await ClockCycles(dut.clk, 2, rising=False)
+            assert int(dut.uio_out.value) & (done | lost | error | valid) == done | error
+        else:
+            await ClockCycles(dut.clk, 2, rising=False)
+            assert int(dut.uio_out.value) & (done | lost | error | valid) == done | valid
+        dut._log.info("CAN active TX %d bps %s passed", bitrate, case)
+
+
+@cocotb.test()
+async def test_can_active_tx_500kbps(dut):
+    await can_active_tx_cases(dut, 500_000, 120)
+
+
+@cocotb.test()
+async def test_can_active_tx_1mbps(dut):
+    await can_active_tx_cases(dut, 1_000_000, 60)
+
+
+async def can_live_rx_case(dut, host, wire, *, bitrate, period, expected, edge_index=None,
+                           phase_ps=4_167, ppm=0, jitter_ps=0, late_error_index=None):
+    bit_ps = period * 16_666
+    feedback = 1 << CAN_ONE
+    tx, done, error, valid = (1 << pin for pin in (CAN_TX, CAN_DONE, CAN_ERROR, CAN_VALID))
+    words, data = can_receive_active(bitrate=bitrate)
+    await host.reset()
+    dut.uio_in.value = (1 << CAN_RX) | feedback
+    await host.start(words, data=data, extended=True)
+    await can_wait_ready(dut, period)
+    start_ps = int(get_sim_time(unit="ps")) + phase_ps
+    sender = cocotb.start_soon(can_send_wire(dut, wire, bit_ps, phase_ps, ppm, jitter_ps,
+                                            feedback=feedback))
+    last = 1
+    edges = []
+    for _ in range((len(wire) + 35) * period):
+        assert not int(dut.uio_oe.value) & (1 << CAN_RX)
+        level = int(bool(int(dut.uio_out.value) & tx))
+        if level != last:
+            edges.append((int(get_sim_time(unit="ps")) - start_ps, level))
+            last = level
+        if int(dut.uio_out.value) & done:
+            break
+        await FallingEdge(dut.clk)
+    else:
+        raise AssertionError(f"Live CAN receiver did not finish, TX edges {edges}")
+    await sender
+    status = int(dut.uio_out.value)
+    assert status & (valid | error) == (valid if expected == "ack" else error), (expected, edges, status)
+    if expected == "reject":
+        assert not edges, edges
+        dut._log.info("CAN live RX %d bps unsupported header rejected", bitrate)
+        return
+    pulses = [(edge_index, 1 if expected in ("ack", "ack_then_error") else 6)]
+    if late_error_index is not None:
+        pulses.append((late_error_index, 6))
+    assert len(edges) == 2 * len(pulses), (expected, edges)
+    host_bit_ps = bit_ps * (1_000_000 + ppm) // 1_000_000
+    for index, (wire_index, width) in enumerate(pulses):
+        fall, rise = edges[2 * index:2 * index + 2]
+        assert (fall[1], rise[1]) == (0, 1)
+        start_error = fall[0] - wire_index * host_bit_ps
+        tolerance = bit_ps // 10 if ppm or jitter_ps else 4 * 16_666
+        assert abs(start_error) <= tolerance, (expected, wire_index, edges, start_error)
+        assert rise[0] - fall[0] == width * bit_ps
+        dut._log.info("CAN live RX %d bps %s at bit %d, width %d bits, "
+                      "start offset %.2f ns, %d ppm, jitter +/- %d ps", bitrate,
+                      expected, wire_index, width, start_error / 1000, ppm, jitter_ps)
+
+
+async def can_live_rx_cases(dut, bitrate, period):
+    host = LoaderHost(dut, clock_ps=16_666)
+    rng = Random(0xCA16)
+    frames = [(0, b""), (0x009, b""), (0x078, b"\x3c" * 8),
+              (0x7FF, b"\xFF" * 8), (0, bytes(8))]
+    frames.extend((rng.randrange(0x800), rng.randbytes(length)) for length in range(1, 9))
+    for index, (identifier, payload) in enumerate(frames):
+        wire = standard_frame_bits(identifier, payload)
+        await can_live_rx_case(dut, host, wire, bitrate=bitrate, period=period,
+                               expected="ack", edge_index=len(wire) - 12,
+                               phase_ps=(1, 4_167, 8_331, 12_499)[index % 4],
+                               ppm=(-200 if index % 2 else 200) if len(payload) == 8 else 0,
+                               jitter_ps=10_000 if len(payload) == 8 else 0)
+    corrupt = can_protected_fixture(0x123, b"\x55\xAA")
+    corrupt[-1] ^= 1
+    wire = can_stuff_bits(corrupt) + [1] * 13
+    await can_live_rx_case(dut, host, wire, bitrate=bitrate, period=period,
+                           expected="error", edge_index=len(wire) - 10)
+    wire = standard_frame_bits(0, b"")
+    wire[5] = 0
+    await can_live_rx_case(dut, host, wire, bitrate=bitrate, period=period,
+                           expected="error", edge_index=6)
+    wire = standard_frame_bits(0x009, b"")
+    wire[-14] ^= 1
+    await can_live_rx_case(dut, host, wire, bitrate=bitrate, period=period,
+                           expected="error", edge_index=len(wire) - 13)
+    wire = standard_frame_bits(0x123, b"\x55\xAA")
+    wire[-13] = 0
+    await can_live_rx_case(dut, host, wire, bitrate=bitrate, period=period,
+                           expected="error", edge_index=len(wire) - 12)
+    wire = standard_frame_bits(0x123, b"\x55\xAA")
+    wire[-4] = 0
+    await can_live_rx_case(dut, host, wire, bitrate=bitrate, period=period,
+                           expected="ack_then_error", edge_index=len(wire) - 12,
+                           late_error_index=len(wire) - 3)
+    invalid = can_protected_fixture(0x123, b"")
+    invalid[15:19] = [1, 0, 0, 1]
+    await can_live_rx_case(dut, host, can_stuff_bits(invalid) + [1] * 13,
+                           bitrate=bitrate, period=period, expected="reject")
+
+
+@cocotb.test()
+async def test_can_live_rx_500kbps(dut):
+    await can_live_rx_cases(dut, 500_000, 120)
+
+
+@cocotb.test()
+async def test_can_live_rx_1mbps(dut):
+    await can_live_rx_cases(dut, 1_000_000, 60)
+
+
 async def check_manchester_tx(dut, payload, *, held_mask=0, final_mask=0, release_clocks=0):
     mask = 1 << ETHERNET_TX
     started_ps = int(get_sim_time(unit="ps"))
@@ -3468,6 +4043,714 @@ async def test_hardware_burst_rejects_invalid_request(dut):
             await FallingEdge(dut.clk)
             assert int(dut.uio_oe.value) in (0, 1 << 5)
         assert int(dut.uio_out.value) == 1 << 5, "Burst did not report the fault"
+
+
+class OneWireHost:
+    """Resolve a pulled-up open-drain bus and record every device pull-low pulse."""
+
+    def __init__(self, dut):
+        self.dut = dut
+        self.loader = LoaderHost(dut, clock_ps=16_666)
+        self.master_low = False
+        self.device_low = False
+        self.edges = []
+
+    def resolve(self):
+        dq = 1 << ONEWIRE_DQ
+        selected = 1 << ONEWIRE_SELECTED
+        enables = int(self.dut.uio_oe.value)
+        outputs = int(self.dut.uio_out.value)
+        assert enables & ~(dq | selected | ONEWIRE_CRC_FEEDBACK) == 0
+        assert not (enables & outputs & dq), "1-Wire target drove the bus high"
+        low = bool(enables & dq)
+        if low != self.device_low:
+            self.edges.append((int(get_sim_time(unit="ps")), low))
+            self.device_low = low
+        self.dut.uio_in.value = (0 if self.master_low or low else dq) | (outputs & enables & ONEWIRE_CRC_FEEDBACK)
+
+    async def watch(self, signal):
+        while True:
+            await signal.value_change
+            await Timer(1, unit="ps")
+            self.resolve()
+
+    def master(self, low):
+        self.master_low = low
+        self.resolve()
+
+    @property
+    def selected(self):
+        return bool(int(self.dut.uio_out.value) & (1 << ONEWIRE_SELECTED))
+
+    async def upload(self, serial, *, alarm=False, sensor=False, **options):
+        await self.loader.reset()
+        self.master(False)
+        words, data = ds18b20_sensor(serial, alarm=alarm, **options) if sensor else ds18b20_rom(serial, alarm=alarm)
+        assert len(words) <= 256 and len(data) == (36 if sensor else 8)
+        await self.loader.start(words, data=data, extended=True)
+        await Timer(10, unit="us")
+        assert not self.device_low and not self.selected
+
+    async def reset_bus(self, duration=480, phase_ps=4_167):
+        await Timer(phase_ps, unit="ps")
+        self.master(True)
+        await Timer(duration, unit="us")
+        self.master(False)
+        released_ps = int(get_sim_time(unit="ps"))
+        index = len(self.edges)
+        await Timer(15, unit="us")
+        assert not self.device_low, "Presence started before 15 us"
+        await Timer(45, unit="us")
+        assert self.device_low, "Presence missing by 60 us"
+        await Timer(180, unit="us")
+        assert not self.device_low
+        await Timer(240, unit="us")
+        pulses = self.edges[index:]
+        assert len(pulses) == 2 and pulses[0][1] and not pulses[1][1], pulses
+        delay = (pulses[0][0] - released_ps) / 1_000_000
+        width = (pulses[1][0] - pulses[0][0]) / 1_000_000
+        assert 15 <= delay <= 60 and 60 <= width <= 240
+        assert abs(delay - 30) < 0.20 and abs(width - 120) < 0.02
+        assert not self.selected
+        self.dut._log.info("1-Wire reset %d us: presence delay %.4f us, width %.4f us",
+                           duration, delay, width)
+
+    async def write_bit(self, bit, *, low_us=None, recovery_us=2):
+        low_us = (6 if bit else 60) if low_us is None else low_us
+        start = len(self.edges)
+        self.master(True)
+        await Timer(low_us, unit="us")
+        self.master(False)
+        await Timer(max(60 - low_us, 0) + recovery_us, unit="us")
+        assert len(self.edges) == start, "Target drove during a master write slot"
+
+    async def write_byte(self, byte, *, alternate=False):
+        for index in range(8):
+            bit = (byte >> index) & 1
+            low = ((1, 15)[index % 2] if bit else (60, 110)[index % 2]) if alternate else None
+            await self.write_bit(bit, low_us=low)
+
+    async def read_bit(self, *, init_us=6, slot_us=62):
+        start = len(self.edges)
+        started_ps = int(get_sim_time(unit="ps"))
+        self.master(True)
+        await Timer(init_us, unit="us")
+        self.master(False)
+        await Timer(15 - init_us, unit="us")
+        value = int(not self.device_low)
+        await Timer(slot_us - 15, unit="us")
+        assert not self.device_low, "Device extended a read slot"
+        pulses = self.edges[start:]
+        if value == 0:
+            assert len(pulses) == 2 and pulses[0][1] and not pulses[1][1]
+            delay = (pulses[0][0] - started_ps) / 1_000_000
+            width = (pulses[1][0] - pulses[0][0]) / 1_000_000
+            assert 0 <= delay < 15
+            assert abs(width - 45) < 0.02
+        else:
+            assert not pulses, "Unexpected pull-low pulse in a read-one slot"
+        return value
+
+    async def read_bytes(self, count):
+        result = bytearray()
+        for byte in range(count):
+            value = 0
+            for bit in range(8):
+                value |= (await self.read_bit(init_us=(1, 6)[bit % 2])) << bit
+            result.append(value)
+        return bytes(result)
+
+    async def read_rom(self):
+        return await self.read_bytes(8)
+
+    async def search(self, command, expected):
+        await self.write_byte(command, alternate=True)
+        for byte in expected:
+            for index in range(8):
+                bit = (byte >> index) & 1
+                assert await self.read_bit(init_us=1) == bit
+                assert await self.read_bit(init_us=6) == 1 - bit
+                await self.write_bit(bit, low_us=15 if bit else 60)
+        assert not self.selected
+
+
+def check_onewire_rom_crc(rom):
+    # Independent MSB-oriented long division over the LSB-first wire stream.
+    remainder = int("".join(f"{byte:08b}"[::-1] for byte in rom), 2)
+    while remainder.bit_length() > 8:
+        remainder ^= 0x131 << (remainder.bit_length() - 9)
+    assert remainder == 0
+
+
+@cocotb.test()
+async def test_onewire_reset_read_rom_60mhz(dut):
+    host = OneWireHost(dut)
+    monitors = [cocotb.start_soon(host.watch(pin)) for pin in (dut.uio_oe, dut.uio_out)]
+    serial = bytes.fromhex("0123456789ab")
+    expected = bytes.fromhex("280123456789ab33")
+    try:
+        await host.upload(serial, sensor=True)
+        for low in (120, 400):
+            start = len(host.edges)
+            host.master(True)
+            await Timer(low, unit="us")
+            host.master(False)
+            await Timer(500, unit="us")
+            assert len(host.edges) == start, "A short low pulse triggered presence"
+        await host.reset_bus(480)
+        await host.write_byte(0x33, alternate=True)
+        actual = await host.read_rom()
+        assert actual == expected
+        check_onewire_rom_crc(actual)
+        assert host.selected
+        await host.reset_bus(960, phase_ps=12_499)
+        await host.write_byte(0x33)
+        assert await host.read_bit() == 0
+        # A new reset can interrupt the ROM transmission, even in a zero slot.
+        await host.reset_bus(500, phase_ps=8_331)
+        await host.write_byte(0x33)
+        assert await host.read_rom() == expected
+    finally:
+        for monitor in monitors:
+            monitor.cancel()
+
+
+@cocotb.test()
+async def test_onewire_match_skip_60mhz(dut):
+    host = OneWireHost(dut)
+    monitors = [cocotb.start_soon(host.watch(pin)) for pin in (dut.uio_oe, dut.uio_out)]
+    expected = bytes.fromhex("28001122334455a6")
+    try:
+        await host.upload(expected[1:7])
+        await host.reset_bus()
+        await host.write_byte(0xCC)
+        assert host.selected
+        for candidate in (expected, bytes([expected[0] ^ 1]) + expected[1:],
+                          expected[:-1] + bytes([expected[-1] ^ 1])):
+            await host.reset_bus(500)
+            await host.write_byte(0x55, alternate=True)
+            for byte in candidate:
+                await host.write_byte(byte)
+            assert host.selected == (candidate == expected)
+            assert await host.read_bit() == 1  # No function response in this checkpoint.
+        await host.reset_bus()
+        await host.write_byte(0x55)
+        await host.write_byte(expected[0])
+        await host.reset_bus()  # Interrupt Match ROM.
+        await host.write_byte(0x99)
+        assert not host.selected and await host.read_bit() == 1
+        await host.reset_bus()
+        await host.write_byte(0xCC)
+        assert host.selected
+    finally:
+        for monitor in monitors:
+            monitor.cancel()
+
+
+@cocotb.test()
+async def test_onewire_search_rom_60mhz(dut):
+    host = OneWireHost(dut)
+    monitors = [cocotb.start_soon(host.watch(pin)) for pin in (dut.uio_oe, dut.uio_out)]
+    expected = bytes.fromhex("28fedcba98765421")
+    try:
+        await host.upload(expected[1:7], sensor=True)
+        await host.reset_bus()
+        await host.search(0xF0, expected)
+        assert await host.read_bit() == 1
+        # A discovered address must be usable for function commands without a new upload.
+        await host.reset_bus()
+        await host.write_byte(0x55)
+        for byte in expected:
+            await host.write_byte(byte)
+        assert host.selected
+        await host.write_byte(0xBE)
+        packet = await host.read_bytes(9)
+        assert packet[:8] == bytes.fromhex("50054b467fff0c10")
+        check_onewire_rom_crc(packet)
+        await host.reset_bus()
+        await host.write_byte(0xF0)
+        assert await host.read_bit() == 0
+        assert await host.read_bit() == 1
+        await host.write_bit(1)  # Choose the wrong branch at the first ROM bit.
+        assert await host.read_bit() == 1
+        assert await host.read_bit() == 1
+        await host.reset_bus()
+        await host.write_byte(0xEC)
+        assert await host.read_bit() == 1
+        assert await host.read_bit() == 1
+        await host.upload(expected[1:7], sensor=True, alarm=True)
+        await host.reset_bus()
+        await host.search(0xEC, expected)
+        await host.reset_bus()
+        await host.write_byte(0xF0)
+        assert await host.read_bit() == 0
+        await host.reset_bus()  # Interrupt the search before the complement.
+        await host.write_byte(0xCC)
+        assert host.selected
+    finally:
+        for monitor in monitors:
+            monitor.cancel()
+
+
+@cocotb.test()
+async def test_onewire_scratchpad_60mhz(dut):
+    host = OneWireHost(dut)
+    monitors = [cocotb.start_soon(host.watch(pin)) for pin in (dut.uio_oe, dut.uio_out)]
+    serial = bytes.fromhex("0123456789ab")
+
+    async def command(code, data=()):
+        await host.reset_bus()
+        await host.write_byte(0xCC)
+        assert host.selected
+        await host.write_byte(code)
+        for byte in data:
+            await host.write_byte(byte)
+
+    async def scratch(expected):
+        await command(0xBE)
+        packet = await host.read_bytes(9)
+        assert packet[:8] == expected, packet.hex()
+        check_onewire_rom_crc(packet)
+        assert await host.read_bit() == 1
+
+    try:
+        await host.upload(serial, sensor=True)
+        await host.reset_bus()
+        await host.write_byte(0x33)
+        rom = await host.read_rom()
+        assert rom == bytes.fromhex("280123456789ab33")
+        await scratch(bytes.fromhex("50054b467fff0c10"))
+        await command(0x4E, (0x12, 0xE0, 0x20))
+        await scratch(bytes.fromhex("500512e03fff0c10"))
+        await command(0x48)
+        await command(0x4E, (0x71, 0x06, 0x60))
+        await scratch(bytes.fromhex("500571067fff0c10"))
+        await command(0xB8)
+        assert await host.read_bit() == 1
+        await scratch(bytes.fromhex("500512e03fff0c10"))
+        await command(0xB4)
+        assert await host.read_bit() == 1
+        await host.reset_bus()
+        await host.write_byte(0x55)
+        for byte in rom:
+            await host.write_byte(byte)
+        assert host.selected
+        await host.write_byte(0xBE)
+        packet = await host.read_bytes(9)
+        assert packet[:8] == bytes.fromhex("500512e03fff0c10")
+        check_onewire_rom_crc(packet)
+        await host.reset_bus()
+        await host.write_byte(0x55)
+        for byte in bytes([rom[0] ^ 1]) + rom[1:]:
+            await host.write_byte(byte)
+        assert not host.selected
+        await host.write_byte(0xBE)
+        assert await host.read_bytes(1) == b"\xff"
+    finally:
+        for monitor in monitors:
+            monitor.cancel()
+
+
+@cocotb.test()
+async def test_onewire_conversion_60mhz(dut):
+    host = OneWireHost(dut)
+    monitors = [cocotb.start_soon(host.watch(pin)) for pin in (dut.uio_oe, dut.uio_out)]
+    conversion_us = 8000
+    raw = -161
+
+    async def command(code, data=()):
+        await host.reset_bus()
+        await host.write_byte(0xCC)
+        await host.write_byte(code)
+        for byte in data:
+            await host.write_byte(byte)
+
+    try:
+        await host.upload(bytes.fromhex("0123456789ab"), sensor=True,
+                          temperature_raw=raw, conversion_us=conversion_us)
+        for resolution in range(9, 13):
+            config = 0x1F | ((resolution - 9) << 5)
+            await command(0x4E, (0x4B, 0x46, config))
+            await command(0x44)
+            started = int(get_sim_time(unit="ps"))
+            assert await host.read_bit(init_us=1) == 0
+            expected_us = conversion_us // (1 << (12 - resolution))
+            # Probe before and after the resolution-dependent deadline.
+            await Timer(expected_us - 200, unit="us")
+            assert await host.read_bit(init_us=6) == 0
+            await Timer(250, unit="us")
+            assert await host.read_bit(init_us=1) == 1
+            elapsed = (int(get_sim_time(unit="ps")) - started) / 1_000_000
+            dut._log.info("1-Wire %d-bit conversion ready by %.1f us (nominal %d us)",
+                          resolution, elapsed, expected_us)
+            await command(0xBE)
+            packet = await host.read_bytes(9)
+            expected_raw = (raw & 0xFFFF) & ~((1 << (12 - resolution)) - 1)
+            assert packet[:2] == expected_raw.to_bytes(2, "little"), packet.hex()
+            assert packet[2:8] == bytes([0x4B, 0x46, config, 0xFF, 0x0C, 0x10])
+            check_onewire_rom_crc(packet)
+        # Reset while the conversion is active; the deadline still advances.
+        await command(0x44)
+        assert await host.read_bit() == 0
+        await host.reset_bus()
+        await Timer(conversion_us, unit="us")
+        await command(0xBE)
+        packet = await host.read_bytes(9)
+        assert packet[:2] == (raw & 0xFFFF).to_bytes(2, "little")
+        check_onewire_rom_crc(packet)
+    finally:
+        for monitor in monitors:
+            monitor.cancel()
+
+
+@cocotb.test()
+async def test_onewire_conversion_interrupted_60mhz(dut):
+    host = OneWireHost(dut)
+    monitors = [cocotb.start_soon(host.watch(pin)) for pin in (dut.uio_oe, dut.uio_out)]
+
+    async def read_scratchpad():
+        await host.reset_bus()
+        await host.write_byte(0xCC)
+        await host.write_byte(0xBE)
+        packet = await host.read_bytes(9)
+        check_onewire_rom_crc(packet)
+        return packet
+
+    try:
+        await host.upload(bytes.fromhex("0123456789ab"), sensor=True,
+                          temperature_raw=401, conversion_us=8000)
+        await host.reset_bus()
+        await host.write_byte(0xCC)
+        await host.write_byte(0x44)
+        assert await host.read_bit() == 0
+        # Reset while busy and read the previous value before the deadline.
+        packet = await read_scratchpad()
+        assert packet[:2] == b"\x50\x05"
+        await Timer(8000, unit="us")
+        # The distinct new value proves reset did not cancel the conversion.
+        packet = await read_scratchpad()
+        assert packet[:2] == b"\x91\x01"
+        assert packet[2:8] == bytes.fromhex("4b467fff0c10")
+    finally:
+        for monitor in monitors:
+            monitor.cancel()
+
+
+class JtagHost:
+    """Drive an external TCK and check the target against the TAP state diagram."""
+
+    # Successors for TMS=0 and TMS=1, independent of the assembled branches.
+    successors = {
+        "reset": ("idle", "reset"),
+        "idle": ("idle", "select_dr"),
+        "select_dr": ("capture_dr", "select_ir"),
+        "capture_dr": ("shift_dr", "exit1_dr"),
+        "shift_dr": ("shift_dr", "exit1_dr"),
+        "exit1_dr": ("pause_dr", "update_dr"),
+        "pause_dr": ("pause_dr", "exit2_dr"),
+        "exit2_dr": ("shift_dr", "update_dr"),
+        "update_dr": ("idle", "select_dr"),
+        "select_ir": ("capture_ir", "reset"),
+        "capture_ir": ("shift_ir", "exit1_ir"),
+        "shift_ir": ("shift_ir", "exit1_ir"),
+        "exit1_ir": ("pause_ir", "update_ir"),
+        "pause_ir": ("pause_ir", "exit2_ir"),
+        "exit2_ir": ("shift_ir", "update_ir"),
+        "update_ir": ("idle", "select_dr"),
+    }
+
+    def __init__(self, dut):
+        self.dut = dut
+        self.loader = LoaderHost(dut, clock_ps=16_666)
+        self.low_ps = self.high_ps = 500_000
+        self.jitter = Random(0x7C4)
+        self.jitter_ps = 0
+        self.last_tdo_change = None
+        self.delays, self.setup, self.hold = [], [], []
+
+    async def watch_tdo(self, signal):
+        while True:
+            await signal.value_change
+            self.last_tdo_change = get_sim_time(unit="ps")
+
+    async def upload(self, idcode):
+        await self.loader.reset()
+        words, data = jtag_tap(idcode)
+        await self.loader.start(words, data=data, extended=True)
+        await Timer(500, unit="ns")
+        self.state = "reset"
+        self.idcode = idcode
+        self.instruction = 1
+        self.cycles = 0
+        assert self.tdo() is None
+
+    def tdo(self):
+        enables = int(self.dut.uio_oe.value)
+        assert enables in (0, 0x08), f"Unexpected output enables {enables:#x}"
+        return (int(self.dut.uio_out.value) >> 3) & 1 if enables else None
+
+    def check_scan_edge(self, tdi, tdo):
+        # Model the serial path as an integer shift register, independently of
+        # the firmware's byte cursors. The last bit shifts even when TMS is high.
+        if self.state == "reset":
+            self.instruction = 1
+        elif self.state == "capture_ir":
+            self.shift_value, self.width = 1, 4
+        elif self.state == "update_ir":
+            self.instruction = self.shift_value
+        elif self.state == "capture_dr":
+            if self.instruction == 1:
+                self.shift_value, self.width = self.idcode, 32
+            else:
+                self.shift_value, self.width = 0, 1
+        elif self.state in ("shift_ir", "shift_dr"):
+            assert tdo == self.shift_value & 1, (
+                f"TCK {self.cycles}, {self.state}, IR={self.instruction:#x}, "
+                f"register={self.shift_value:#x}, TDO={tdo}"
+            )
+            self.shift_value = (self.shift_value >> 1) | (tdi << (self.width - 1))
+
+    async def tick(self, tms, tdi=0):
+        # TCK, TMS, TDI and TDO are uio[0], [1], [2] and [3] respectively.
+        low_ps, high_ps = self.low_ps, self.high_ps
+        if self.jitter_ps:
+            low_ps += self.jitter.randint(-self.jitter_ps, self.jitter_ps)
+            high_ps += self.jitter.randint(-self.jitter_ps, self.jitter_ps)
+        previous = self.tdo()
+        pins = (tms << 1) | (tdi << 2)
+        fall_ps = get_sim_time(unit="ps")
+        self.dut.uio_in.value = pins
+        await Timer(25, unit="ns")
+        assert self.tdo() == previous, "TDO changed before the synchronized fall"
+        await Timer(50, unit="ns")
+        bit = self.tdo()
+        shifting = self.state in ("shift_ir", "shift_dr")
+        assert (bit is not None) == shifting, f"TDO ownership in {self.state}"
+        await Timer(low_ps - 75_000, unit="ps")
+        assert self.tdo() == bit, "TDO changed before the sampling edge"
+        if self.last_tdo_change is not None and self.last_tdo_change >= fall_ps:
+            delay_ps = self.last_tdo_change - fall_ps
+            assert 25_000 <= delay_ps <= 75_000, f"TDO changed {delay_ps} ps after TCK fell"
+            self.delays.append(delay_ps)
+            self.setup.append(low_ps - delay_ps)
+            self.hold.append(self.last_tdo_change - self.rise_ps)
+        self.rise_ps = fall_ps + low_ps
+        self.dut.uio_in.value = pins | 1
+        self.cycles += 1
+        self.check_scan_edge(tdi, bit)
+        self.state = self.successors[self.state][tms]
+        await Timer(high_ps, unit="ps")
+        assert self.tdo() == bit, "TDO changed during TCK high"
+        return bit
+
+    async def route(self, tms_bits):
+        for tms in tms_bits:
+            await self.tick(int(tms))
+
+    async def scan(self, register, value, width):
+        assert self.state in ("idle", "update_ir", "update_dr")
+        await self.route("1100" if register == "ir" else "100")
+        result = 0
+        for index in range(width):
+            bit = await self.tick(int(index == width - 1), (value >> index) & 1)
+            result |= bit << index
+        await self.route("10")  # Exit1 -> Update -> Idle
+        return result
+
+    async def pause(self, rng, *, resume=True):
+        """Take Exit1 through Pause and Exit2 while toggling unrelated TDI."""
+        assert self.state in ("exit1_ir", "exit1_dr")
+        for _ in range(rng.randint(2, 12)):
+            await self.tick(0, rng.getrandbits(1))
+        await self.tick(1, rng.getrandbits(1))
+        await self.tick(int(not resume), rng.getrandbits(1))
+
+
+@cocotb.test()
+async def test_jtag_idcode_60mhz(dut):
+    host = JtagHost(dut)
+    for idcode in (0x1A2B3C4D, 0xD0E1F203):
+        await host.upload(idcode)
+        await host.route("111110")
+        assert await host.scan("dr", 0, 32) == idcode
+        # A longer chain must return TDI after 32 clocks, across two wraps.
+        pattern = 0x15A037E214EC958B6D
+        assert await host.scan("dr", pattern, 101) == idcode | (pattern << 32)
+        assert await host.scan("dr", 0xFFFFFFFF, 32) == idcode
+
+    # Include the output-enable edges at the ends of each scan.
+    monitors = [cocotb.start_soon(host.watch_tdo(pin)) for pin in (dut.uio_out, dut.uio_oe)]
+    try:
+        await check_jtag_clock_variation(host)
+    finally:
+        for monitor in monitors:
+            monitor.cancel()
+
+
+async def check_jtag_clock_variation(host):
+    # Keep the TAP in Idle between profiles. Exercise the longest continuous
+    # IDCODE path (cursor wrap) three times per scan, without pause cycles.
+    rng = Random(0x7C5)
+    for period_ps, duty, jitter_ps in (
+        (366_704, 50, 0),  # 2.727 MHz, symmetric TCK
+        (374_160, 50, 0),  # Both pulses at the 2.5 MHz profile minimum
+        (396_000, 48, 3_000), (396_000, 52, 3_000),
+        (400_000, 50, 3_000),
+        (404_000, 48, 3_000), (404_000, 52, 3_000),
+    ):
+        host.high_ps = period_ps * duty // 100
+        host.low_ps = period_ps - host.high_ps
+        host.jitter_ps = jitter_ps
+        host.delays.clear()
+        host.setup.clear()
+        host.hold.clear()
+        for phase_ps in (0, 4_166, 8_333, 12_499):
+            # Align the first falling edge relative to the next core clock.
+            await FallingEdge(host.dut.clk)
+            if phase_ps:
+                await Timer(phase_ps, unit="ps")
+            await host.route("111110")
+            assert await host.scan("ir", 0xF, 4) == 1
+            bypass = rng.getrandbits(17)
+            assert await host.scan("dr", bypass, 18) == bypass << 1
+            assert await host.scan("ir", 1, 4) == 1
+            pattern = rng.getrandbits(69)
+            assert await host.scan("dr", pattern, 101) == (pattern << 32) | host.idcode
+        assert min(host.setup) >= 100_000 and min(host.hold) >= 200_000
+        host.dut._log.info(
+            "JTAG period %d ps, high %d%%, jitter +/- %d ps: TDO %d..%d ps, "
+            "min setup %d ps, min hold %d ps", period_ps, duty, jitter_ps,
+            min(host.delays), max(host.delays), min(host.setup), min(host.hold),
+        )
+
+
+@cocotb.test()
+async def test_jtag_bypass_60mhz(dut):
+    host = JtagHost(dut)
+    await host.upload(0x1A2B3C4D)
+    await host.route("111110")
+    for instruction in (0xF, 0x6):
+        assert await host.scan("ir", instruction, 4) == 0b0001
+        # End the second scan with a one. Capture-DR must clear it for the third.
+        for pattern in (0x96B5, 0x1FFFF, 0x0000):
+            assert await host.scan("dr", pattern, 17) == (pattern & 0xFFFF) << 1
+    assert await host.scan("ir", 0x1, 4) == 0b0001
+    assert await host.scan("dr", 0, 32) == 0x1A2B3C4D
+
+
+@cocotb.test()
+async def test_jtag_tap_reset_60mhz(dut):
+    host = JtagHost(dut)
+    await host.upload(0x89ABCDEF)
+    await host.route("0")
+    # Find one route from Idle to each of the 16 states, including both pauses.
+    paths = {"idle": ""}
+    pending = ["idle"]
+    for state in pending:
+        for tms, destination in enumerate(host.successors[state]):
+            if destination not in paths:
+                paths[destination] = paths[state] + str(tms)
+                pending.append(destination)
+    assert len(paths) == 16
+    for state, path in paths.items():
+        assert await host.scan("ir", 0xF, 4) == 1
+        await host.route(path)
+        assert host.state == state
+        await host.route("11111")
+        assert host.state == "reset"
+        await host.tick(0)
+        assert await host.scan("dr", 0, 32) == 0x89ABCDEF, f"Reset from {state}"
+
+
+@cocotb.test()
+async def test_jtag_randomized_scans_60mhz(dut):
+    rng = Random(0x5CA1)
+    host = JtagHost(dut)
+    idcode = rng.getrandbits(32) | 1
+    await host.upload(idcode)
+    await host.route("111110")
+    instructions = list(range(16))
+    rng.shuffle(instructions)
+    for instruction in instructions:
+        # Incoming bits ahead of the last four simulate another device in the
+        # chain. Only the final four bits may select the next data register.
+        prefix_width = rng.randint(1, 19)
+        prefix = rng.getrandbits(prefix_width)
+        value = (instruction << prefix_width) | prefix
+        assert await host.scan("ir", value, prefix_width + 4) == (prefix << 4) | 1
+        for width in (1, 32, rng.randint(65, 130)):
+            value = rng.getrandbits(width)
+            expected = (value << 32) | idcode if instruction == 1 else value << 1
+            assert await host.scan("dr", value, width) == expected & ((1 << width) - 1)
+
+
+@cocotb.test()
+async def test_jtag_pause_resume_60mhz(dut):
+    rng = Random(0xA115E)
+    host = JtagHost(dut)
+    idcode = rng.getrandbits(32) | 1
+    await host.upload(idcode)
+    await host.route("0")
+    for instruction in (0xF, 0x1, 0xF, 0x1):
+        # Enter Pause-IR directly from Capture-IR, then pause between bits.
+        await host.route("1101")
+        await host.pause(rng)
+        for index in range(4):
+            await host.tick(1, (instruction >> index) & 1)
+            await host.pause(rng, resume=index < 3)
+        assert host.state == "update_ir"
+
+        # From Update-IR go straight to Select-DR. Pause before the first
+        # bit and on both sides of the IDCODE history buffer wrap points.
+        await host.route("101")
+        await host.pause(rng)
+        value = rng.getrandbits(97)
+        result = 0
+        for index in range(97):
+            leave = index + 1 in (1, 31, 32, 33, 63, 64, 65, 97)
+            bit = await host.tick(int(leave), (value >> index) & 1)
+            result |= bit << index
+            if leave:
+                await host.pause(rng, resume=index < 96)
+        assert host.state == "update_dr"
+        expected = (value << 32) | idcode if instruction == 1 else value << 1
+        assert result == expected & ((1 << 97) - 1)
+
+
+@cocotb.test()
+async def test_jtag_interrupted_scans_60mhz(dut):
+    rng = Random(0xAB07)
+    host = JtagHost(dut)
+    idcode = rng.getrandbits(32) | 1
+    await host.upload(idcode)
+    await host.route("0")
+    for register, instruction in (("ir", 0xF), ("dr", 0x1), ("dr", 0xF)):
+        for stop in ("shift", "pause", "exit2"):
+            await host.scan("ir", instruction, 4)
+            await host.route("1100" if register == "ir" else "100")
+            count = rng.randint(1, 3 if register == "ir" else 31)
+            for _ in range(count):
+                await host.tick(0, rng.getrandbits(1))
+            if stop != "shift":
+                await host.tick(1, rng.getrandbits(1))
+                await host.tick(0, rng.getrandbits(1))
+                if stop == "exit2":
+                    await host.tick(1, rng.getrandbits(1))
+            assert host.state == f"{stop}_{register}"
+            for _ in range(5):
+                await host.tick(1, rng.getrandbits(1))
+            assert host.state == "reset"
+            await host.tick(0)
+            assert await host.scan("dr", rng.getrandbits(32), 32) == idcode
+
+    # An early Update-IR commits the partial scan. A short DR scan must also
+    # leave a fresh capture on the next transaction without a TAP reset.
+    for width in (1, 2, 3):
+        await host.scan("ir", rng.getrandbits(width), width)
+        assert await host.scan("dr", 0x55, 8) == 0xAA
+        await host.scan("ir", 1, 4)
+        await host.scan("dr", rng.getrandbits(31), rng.randint(1, 31))
+        assert await host.scan("dr", 0, 32) == idcode
 
 
 @cocotb.test()

@@ -27,6 +27,7 @@ __pycache__/
 .pytest_cache/
 
 # Generated program images, simulation outputs, and waveforms
+*.log
 *.nibbles
 *.vvp
 *.vcd

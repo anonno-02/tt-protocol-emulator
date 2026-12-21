@@ -1,19 +1,27 @@
 # Verification
 
-[Project overview](../README.md) · [Instruction reference](../docs/isa.md) · [Demo and bench guide](../docs/bench.md) · [USB simulation guide](../docs/usb.md) · [Ethernet simulation guide](../docs/ethernet.md)
+[Project overview](../README.md) · [Instruction reference](../docs/isa.md) · [Demo and bench guide](../docs/bench.md) · [USB simulation guide](../docs/usb.md) · [Ethernet simulation guide](../docs/ethernet.md) · [CAN simulation guide](../docs/can.md)
 
 ## Current verification status
 
 | Check | Result |
 | --- | --- |
-| Flip-flop RTL regression | 87/87 passed |
-| SRAM RTL regression | 87/87 passed |
+| Flip-flop RTL regression | 109/109 passed |
+| SRAM RTL regression | 109/109 passed |
 | Assembler | 3/3 passed |
 | Frozen SRAM layout at 60 MHz | GDS and precheck passed; see [corner results](#framed-buffered-rtl-freeze-at-60-mhz) |
-| GitHub gate-level regression at `67b8492` | 65/65 passed |
+| [GitHub gate-level regression at `16634b5`](https://github.com/anonno-02/tt-protocol-emulator/actions/runs/50525945731/job/155907425882) | 87/87 passed |
+| Standalone JTAG clock sweep | Passed with each instruction memory |
+| Targeted Classic CAN transmission, reception, on-chip framing and active transactions | 10/10 passed with each instruction memory |
+| 1-Wire DS18B20 discovery and function commands | 6/6 passed with each instruction memory |
 | Physical bench | Pending |
 
-The 87-test results come from local RTL simulation of the latest USB and Ethernet upload programs. The published gate-level run covers the earlier 65-test revision.
+The full local RTL regression includes the six JTAG, ten CAN and six 1-Wire tests added after the 87-test gate-level run. All 109 expected test cases passed on each memory implementation, with zero failures and zero skips. To run a protocol subset, set `COCOTB_TEST_FILTER` to `test_can_`, `test_jtag_` or `test_onewire_` before starting the runner. Clear the filter for a full regression.
+
+| Local RTL regression | Passed | Failed | Skipped | Simulator runtime |
+| --- | ---: | ---: | ---: | ---: |
+| Flip-flop memory | 109 | 0 | 0 | 88m 20s |
+| SRAM memory | 109 | 0 | 0 | 94m 20s |
 
 ## Run the suite
 
@@ -26,6 +34,14 @@ python -m pip install -r test/requirements.txt
 python -m pytest -q test/test_assembler.py
 python test/run_rtl.py
 ```
+
+Run the same suite using the SRAM instruction memory with the matching IHP behavioral models in a local directory.
+
+```sh
+python test/run_rtl.py --sram-model-dir PATH
+```
+
+See [layout and gate-level checks](#layout-and-gate-level-checks) for the model filenames and hardening workflow. The two local runs use separate build directories, `test/sim_build/rtl-runner/` and `test/sim_build/rtl-sram/`.
 
 To reproduce the GitHub Actions simulator invocation or record an FST waveform, use GNU Make from a checkout path without spaces.
 
@@ -49,9 +65,14 @@ The cocotb tests exercise the top level through the same loader and programmable
 | Loader and memory | Legacy and extended upload frames, rejected lengths, incomplete frames, branch and return across address 127, execution at address 255, 64-byte preload, and reset. |
 | Indexed buffer access | Walks linked packet-table rows, writes indexed results and a sequential log, checks optional increment, rejects address overflow without wrapping, and checks the last byte and written length. |
 | SWD IDCODE | At a 60 MHz core and 1 MHz SWCLK, checks the 32-bit IDCODE and even data parity, consecutive reads, one-clock turnarounds in both directions, and silence after a bad request parity bit. |
+| [JTAG TAP](../docs/bench.md#jtag-tap) | Checks reset from all 16 states, IDCODE, BYPASS, all 16 instruction values, repeated scans, pause/resume, interrupted scans and TDO release. The IDCODE test also measures [clock variation and margins](#jtag-clock-limits). |
+| [Classic CAN TX/RX](../docs/can.md#classic-can-transmit) | Checks 11-bit data frames at 500 kbit/s and 1 Mbit/s, all DLC values from 0 to 8, CRC-15, complementary stuff bits, frame delimiters, intermission and TXD timing. RX checks idle qualification, SOF, raw wire capture, sample timing and readback. The independent host decoder checks the captured CRC and stuffing. |
+| [Classic CAN on-chip framing](#classic-can-on-chip-framing) | Generates CRC-15 and stuffs bits on-chip, then verifies unstuffed data and distinguishes stuffing, CRC and frame errors in the checked receiver. |
+| [Classic CAN active transactions](#classic-can-active-transactions) | Live CRC, ACK and error flag timing, arbitration loss and transmitter bus monitoring at both CAN bit rates. |
 | Pin instructions | Timed drive, open-drain release, atomic output updates, synchronized inputs, edge waits, and remapped shifts in both bit orders. |
 | UART | Fixed-byte transmit, receive and echo, input bit-period offsets, false starts, framing errors, and recovery. |
 | I²C TMP117 | Address matching, repeated START, device ID, soft reset, `Data_Ready`, and the fan cycle at 100 and 400 kHz. The test uses shortened conversion and scenario delays. |
+| [1-Wire DS18B20](../docs/bench.md#1-wire-ds18b20) | Reset and presence timing, ROM selection and discovery, programmable conversion timing, scratchpad memory, configuration copy/recall and CRC-8 readback. |
 | SPI | All four modes, SCK timing, continuous chip select, ten-byte packets, early and late mismatches, and stored replies. |
 | Hardware burst | At a 60 MHz simulated core clock, exchanges three bytes at 2.5 MHz in SPI modes 0–3 and in both bit orders, including an RX mismatch at the buffer boundary. Sends a raw 1.5 Mbit/s timed serial stream, stops on reset, and rejects overflow, pin conflicts, and undersized periods. |
 | External-clock burst | At a 60 MHz simulated core clock, exchanges two bytes under an external clock in all four modes and both bit orders. Checks that the clock pin stays released, that a clock pause leaves the burst active, that RX reaches buffer byte 63, and that reset aborts the transfer. |
@@ -79,6 +100,212 @@ The cocotb tests exercise the top level through the same loader and programmable
 | Assembler | Forward and backward labels, named pins, invalid targets, instruction limits, and separate frame and usage output. |
 
 The [framed buffered RTL manifest](rtl-framed-buffered-freeze.sha256) identifies the current 60 MHz SRAM freeze. The [earlier manifest](rtl-freeze.sha256) records the RTL used to demonstrate PS/2 as a firmware-only addition.
+
+### 1-Wire checkpoints
+
+The combined DS18B20 firmware uses 253 instructions and 36 data bytes at a 60 MHz core clock. The upload includes all five ROM commands and six sensor function commands. The smaller 106-word ROM-only compatibility image uses eight data bytes. Cocotb resolves DQ as a pulled-up open-drain line and checks that the target never drives it high.
+
+| Test | Coverage |
+| --- | --- |
+| `test_onewire_reset_read_rom_60mhz` | Combined image: rejection of 120 and 400 µs low pulses, reset widths 480/500/960 µs, full ROM reads, independent CRC-8 polynomial check, reset interrupting ROM transmission. |
+| `test_onewire_match_skip_60mhz` | ROM-only compatibility image: exact and mismatched ROM addresses, Skip ROM, unsupported command, reset during a partial match and selection status. |
+| `test_onewire_search_rom_60mhz` | Combined image: every ROM bit and complement, correct and wrong branch choices, both Alarm Search modes, reset during search, discovery followed by Match ROM and a CRC-checked scratchpad read without re-uploading. |
+
+The timing fixtures include 1 and 15 µs master write-one pulses, 60 and 110 µs write-zero pulses, read-slot initiation of 1 or 6 µs and read sampling at 15 µs. The target drives the presence pulse for 120 µs and each read-zero pulse for 45 µs. Run `COCOTB_TEST_FILTER='test_onewire_'` with the normal Python runner. [Firmware and pin guide](../docs/bench.md#1-wire-ds18b20)
+
+The firmware stores ROM, scratchpad, configuration shadow, four resolution-specific temperature values and the bit-count table in the 36-byte upload. The sensor tests use the 16,666 ps core period and independently check Dallas CRC-8 by polynomial division over the returned nine bytes.
+
+| Test | Coverage |
+| --- | --- |
+| `test_onewire_scratchpad_60mhz` | Power-up 85 °C, updated TH/TL/configuration, reserved bits, copy/recall, external power indication, Read/Match/Skip ROM, wrong address rejection and scratchpad CRC. |
+| `test_onewire_conversion_60mhz` | Busy and ready read slots at all four resolutions, negative temperature encoding, fractional-bit masking, repeated conversion and CRC. |
+| `test_onewire_conversion_interrupted_60mhz` | Bus reset during conversion, previous reading retained while busy, distinct positive temperature and valid CRC after completion. |
+
+The conversion fixtures use an accelerated 8 ms 12-bit conversion interval, scaled to 1, 2 and 4 ms at the lower resolutions. The default upload retains the nominal DS18B20 delays (93.75 through 750 ms). The full six-test 1-Wire regression can be selected with `COCOTB_TEST_FILTER='test_onewire_'`. All five normalized source hashes match the frozen RTL manifest.
+
+All six 1-Wire tests passed as part of both 109-test regressions. Each memory variant produced 47 presence pulses, with delays of 30.0489–30.0653 µs and a pulse width of 119.9952 µs. The tests also checked read-zero pulse widths against 45 µs and validated the scratchpad and ROM CRCs independently. The combined Search ROM → Match ROM → Read Scratchpad sequence passed without an intervening upload. The separate focused reset and search tests passed on both memory variants before the full runs.
+
+### Classic CAN verification
+
+The ten CAN tests run through the normal loader at a 60 MHz core clock. Five tests exercise each of the two line rates, with independent frame decoding, CRC polynomial division and bus-level timing checks. See the [CAN guide](../docs/can.md) for the six upload modes, pin assignments and limitations.
+
+| Test pair | Main coverage |
+| --- | --- |
+| `test_can_standard_tx_500kbps`, `test_can_standard_tx_1mbps` | [Raw TX](#classic-can-transmission), exact bit timing and complete encoded frames |
+| `test_can_standard_rx_500kbps`, `test_can_standard_rx_1mbps` | [Raw RX](#classic-can-reception), idle qualification, SOF and sampling aperture |
+| `test_can_encoded_500kbps`, `test_can_encoded_1mbps` | [On-chip framing](#classic-can-on-chip-framing), CRC generation/checking, stuffing and invalid frames |
+| `test_can_active_tx_500kbps`, `test_can_active_tx_1mbps` | [Active transactions](#classic-can-active-transactions), ACK, arbitration and transmit errors |
+| `test_can_live_rx_500kbps`, `test_can_live_rx_1mbps` | [Active transactions](#classic-can-active-transactions), live CRC, ACK timing and receive errors |
+
+The same test module exercises SRAM and flip-flop memory. All ten CAN tests passed within each latest 109-test regression. To run only the CAN suite in PowerShell, use the existing RTL runner with the CAN test filter.
+
+```powershell
+$env:COCOTB_TEST_FILTER = 'test_can_'
+python test/run_rtl.py
+python test/run_rtl.py --sram-model-dir PATH
+Remove-Item Env:COCOTB_TEST_FILTER
+```
+
+Replace `PATH` with the directory containing the two IHP SRAM simulation models. The complete regression includes all ten CAN tests automatically.
+
+### Classic CAN transmission
+
+The six-word upload uses a generic timed TX burst at a 60 MHz core clock. The generator computes the CRC-15 and stuffing before upload. A full payload has 98 bits subject to stuffing (19 header, 64 data and 15 CRC). At most 24 complementary bits and the 13-bit trailer including intermission give a 135-bit upper bound, or 17 packed bytes. The CAN ACK slot remains recessive on TXD. See the [CAN guide](../docs/can.md#classic-can-transmit) for pins, commands and scope.
+
+| Test | Bit period | Core clocks per bit |
+| --- | ---: | ---: |
+| `test_can_standard_tx_500kbps` | 2 µs | 120 |
+| `test_can_standard_tx_1mbps` | 1 µs | 60 |
+
+Each rate sends a set of 14 frames, including every payload length, all-zero and all-one payloads, alternating bits, a final CRC stuff bit and a 17-byte packed frame. A separate decoder removes stuffing, checks the 11-bit identifier, DLC and payload, and validates the polynomial remainder of the received header, data and CRC sequence. The test samples every core cycle, checks the recessive trailer and intermission, and verifies that DONE asserts and TXD returns to idle. The 60 MHz simulation clock period is 16,666 ps, giving measured bit intervals of 1,999,920 ps and 999,960 ps respectively.
+
+Both tests passed with SRAM and flip-flop instruction memory, covering 56 frame transmissions in total. The longest tested stream used identifier `0x078` and eight `0x3C` bytes, with 131 bits including intermission, 20 stuff bits and five recessive padding bits.
+
+Run both tests with `COCOTB_TEST_FILTER='test_can_standard_tx_'` and the existing runner or Makefile. For a waveform, set `WAVES=1` with the Python runner and inspect `uio_out[0]` and `uio_out[2]`.
+
+### Classic CAN reception
+
+The 64-word passive receiver qualifies recessive idle with 23 checks separated by half a bit, then waits for SOF. A guard delay rejects short dominant pulses before the raw timed RX burst. It captures 17 bytes MSB first and sends them on `uio[4]` at a 5 Mbit/s diagnostic rate. The captured window begins at SOF, covers 136 bits and may contain bits following the first frame. The host decoder uses the DLC and stuffing to find the first frame's end.
+
+| Test | CAN bit interval | Core clocks per bit |
+| --- | ---: | ---: |
+| `test_can_standard_rx_500kbps` | 2 µs | 120 |
+| `test_can_standard_rx_1mbps` | 1 µs | 60 |
+
+The fixtures cover all nine payload lengths, both ACK levels, a second frame immediately after a short frame's intermission, a 131-bit stream with 20 stuff bits and a final CRC stuff bit. The test varies SOF alignment across four offsets within a core clock. Long frames combine ±0.2% period offset with ±20 ns edge jitter. The TXD output stays recessive during capture and readback.
+
+The receiver rejects a stuck-dominant bus, an eight-bit recessive gap during acquisition and a two-core-clock dominant pulse after READY. An artificial 136-bit stream places the expected level only from 55% to 72% of each bit cell after SOF, checking the fixed sampling cadence across the full buffer. The receive completion interval is about 135.7–135.8 bit periods after SOF. A host-side decoder extracts the first ID, payload and observed ACK from the full packed capture. The checked receive mode below carries out the frame checks on-chip.
+
+Run `COCOTB_TEST_FILTER='test_can_standard_rx_'` with the existing runner to reproduce the capture tests. See [receive pin assignments and decode commands](../docs/can.md#classic-can-receive).
+
+Both receive tests passed on both memory variants (56 frame captures and four sampling-aperture runs), together with both existing transmission tests. The observed DONE latency ranged from 135.696 to 135.771 bit periods after SOF.
+
+### Classic CAN on-chip framing
+
+The new upload modes use only the existing instructions and the timed burst engine. The transmitter's two-byte CRC state is stored left aligned in scratch registers. The polynomial XOR uses shift and rotation instructions with logic-zero and logic-one pad feedback on `uio[5:6]`. The stuffing loop packs wire bits into a 17-byte transmit region, inserting a complement after every run of five equal bits, including a run ending at the last CRC bit.
+
+| Uploaded program | Instruction words | Buffer bytes |
+| --- | ---: | ---: |
+| CRC generation and stuffed transmission | 176 | 33 |
+| Unstuffing and CRC validation | 252 | 48 |
+
+The checked receiver waits for qualified SOF, captures the entire 136-bit window and parses the first frame. It removes stuffed bits, uses the decoded DLC to identify the CRC sequence, checks the fixed-form trailer and verifies a zero CRC remainder. The result contains a status byte and the unstuffed header, data and received CRC. Refer to the [on-chip framing guide](../docs/can.md#classic-can-on-chip-framing) for the output format and pin assignments.
+
+| Fixture | Expected result |
+| --- | --- |
+| All DLCs from 0 to 8, random data, all-zero and all-one data | Valid |
+| 131-bit frame with 20 stuff bits and final CRC stuff-bit fixture | Valid |
+| Changed payload or CRC with corrected wire stuffing | CRC error (2) |
+| Incorrect interior or final stuff bit | Stuffing error (1) |
+| Dominant CRC delimiter or EOF bit, unsupported DLC | Frame error (3) |
+
+Both `test_can_encoded_500kbps` and `test_can_encoded_1mbps` exercise 13 valid transmit and receive fixtures and seven corrupted receive fixtures each. Cocotb compares every emitted TXD bit and the unstuffed readback bytes with expected values, and checks error status independently. Eight-byte receive fixtures include a ±0.2% period offset and ±20 ns edge jitter. Both bit periods retain the exact timing of 120 and 60 core clocks per bit.
+
+Both memory variants passed, for a total of 52 generated frames, 52 accepted frames and 28 rejected frames. The earlier four CAN tests also passed on each variant.
+
+| CAN rate | DONE latency for valid frames, measured from SOF |
+| --- | ---: |
+| 500 kbit/s | 316.37–435.50 µs |
+| 1 Mbit/s | 180.74–299.87 µs |
+
+Each firmware image runs one transaction. Receive processing follows the fixed capture window, so a separate in-frame validation path is required to generate a timely ACK. The logic-zero and logic-one pad levels are fed back in simulation as for the Ethernet CRC program.
+
+To reproduce these tests from the repository root, set `COCOTB_TEST_FILTER='test_can_encoded_'` and run the Python RTL runner with each instruction memory.
+
+### Classic CAN active transactions
+
+The active transmitter checks synchronized RXD during every transmitted bit. It yields if a competing node asserts dominant during a recessive identifier bit. Missing ACK and unexpected bus levels trigger a six-bit dominant error flag, followed by eight recessive delimiter bits and three recessive intermission bits. The image generates one transaction with pre-encoded wire bits.
+
+The active receiver checks the CRC-15 while the frame is arriving. It divides the CRC state into 3-, 4-, 4- and 4-bit chunks. Indexed lookup, carry extraction and one `SAMPLE_IN` per chunk advance the state in 21 core clocks. The overlapping lookup rows and DLC table occupy 62 bytes. The main loop processes stuffing, header fields and length, and reaches the final bit dispatch 51 clocks after the logical bit sample. This fits the 60-clock bit period at 1 Mbit/s. The receiver uses SOF synchronization and a fixed sampling cadence.
+
+| Resource | Active TX | Active RX |
+| --- | ---: | ---: |
+| Instruction slots | Up to 206 | 238 |
+| Buffer bytes | 0 | 62 |
+
+| Test | Coverage |
+| --- | --- |
+| `test_can_active_tx_500kbps`, `test_can_active_tx_1mbps` | Valid ACK; loss of arbitration to a lower-ID frame that finishes on the bus; bit monitoring error; missing ACK. |
+| `test_can_live_rx_500kbps`, `test_can_live_rx_1mbps` | All nine DLC values, final CRC stuff bit, heavily stuffed data, CRC mismatch, interior/final stuff error, CRC delimiter error, ACK followed by an EOF error, unsupported DLC rejection. |
+
+The receiver tests check every dominant pulse, its start relative to the expected bit boundary, and its complete width. They use four SOF phases and long-frame cases with ±200 ppm bit-period offset and ±10 ns injected edge jitter. The active TX tests model RXD as the dominant-low combination of the transmitted bit and peer's bit. The CRC error flag is measured after the ACK delimiter, whereas stuffing and form errors start the flag at the following bit boundary.
+
+Both memory variants passed all four active tests. Across the two rates and two variants there were 52 valid receiver ACKs, 16 error flags without ACK, four ACKs followed by an EOF error flag, four unsupported-header rejections and 16 transmitter scenarios. The lookup transformations also matched the reference polynomial for every one of the 65,536 possible CRC-state/input combinations.
+
+| Rate | Nominal ACK start offset | Offset with tested clock variation | ACK duration |
+| --- | ---: | ---: | ---: |
+| 500 kbit/s | +25.00 to +37.50 ns | −22.48 to +83.10 ns | 120 core clocks |
+| 1 Mbit/s | +25.00 to +37.50 ns | +1.32 to +60.30 ns | 60 core clocks |
+
+Offsets are measured at core falling edges relative to the host's expected bit boundary. A negative value denotes an early assertion. Every tested error flag lasted six bit periods. The receiver retains fixed SOF-referenced timing.
+
+The SRAM waveform independently records the first 1 Mbit/s fixture (ID `0x000`, DLC 0).
+
+| Signal event | Simulation time (ns) |
+| --- | ---: |
+| RXD falling at SOF | 141,402.678 |
+| TXD falling in ACK slot (bit 41) | 182,426.036 |
+| TXD rising at ACK release | 183,425.996 |
+
+The output asserts 24.998 ns after the expected ACK boundary and remains dominant for 999.960 ns, or exactly 60 simulated core clocks.
+
+The CAN guide describes the [active upload commands and status pins](../docs/can.md#classic-can-active-transactions). Run the targeted tests from the repository root with `COCOTB_TEST_FILTER='test_can_(active_tx|live_rx)_'`.
+
+For a waveform using the Python runner in PowerShell, select `test_can_live_rx_1mbps$` as the filter and set `$env:WAVES = '1'`. The SRAM run writes `test/sim_build/rtl-sram/tb.fst`. Open it in GTKWave or Surfer and inspect RXD (`uio_in[1]`), TXD (`uio_out[0]`), DONE (`uio_out[2]`), READY (`uio_out[3]`), error (`uio_out[4]`) and valid (`uio_out[7]`). Clear both environment variables after waveform capture.
+
+### JTAG clock limits
+
+Use **2.5 MHz** for a symmetric TCK or **3.333 MHz** for a host that can hold TCK high twice as long as low. These rates leave margin for the tested clock variation at a 60 MHz core. The limiting factor is the time the uploaded program needs to reach its next edge wait.
+
+| TCK low / high | Nominal rate | Minimum TDO setup | Minimum TDO hold | Passing phases |
+| --- | ---: | ---: | ---: | ---: |
+| 200 / 200 ns | 2.500 MHz | 133.343 ns | 250.005 ns | 9/9 |
+| 183.326 / 183.326 ns | 2.727 MHz | 116.663 ns | 233.325 ns | 9/9 |
+| 178.571 / 178.571 ns | 2.800 MHz | — | — | 2/9 |
+| 100 / 200 ns | 3.333 MHz | 33.343 ns | 250.001 ns | 9/9 |
+| 83.330 / 183.326 ns | 3.750 MHz | 16.667 ns | 233.325 ns | 9/9 |
+
+Both memory variants produced the same results. The simulation uses a 16,666 ps core period. TCK high needs 11 core clocks to store TDI, wrap the IDCODE cursors and prepare the next output. TCK low needs five clocks to commit BYPASS and follow Update-IR directly with Select-DR. At exactly 60 MHz these budgets correspond to 183.333 ns high and 83.333 ns low. A symmetric clock needs 22 core clocks per bit. With independent pulse widths, the minimum is 16 clocks per bit. The two boundary rates have zero whole-cycle reserve.
+
+The [standalone sweep](jtag_sweep.py) places the Update-IR falling edge and the 32nd IDCODE rising edge at nine offsets relative to the core, including 1 ps on either side of a core rise. Reducing either minimum pulse by 2 ps from the simulated boundary caused a miss at one offset. Deliberate overclock cases run separately from the 93-test suite. The sweep checks for a miss in each of those cases and reloads after a miss.
+
+| Clock variation tested | Minimum setup | Minimum hold |
+| --- | ---: | ---: |
+| 2.5 MHz, 396/400/404 ns periods, 48–52% high | 121.817 ns | 238.331 ns |
+| 3.333 MHz, 297/300/303 ns periods, 2:1 high to low | 29.447 ns | 245.546 ns |
+
+Each high and low pulse varies independently by up to ±3 ns using a fixed random seed. The 2.5 MHz test uses 48% and 52% at the two offset periods and 50% at nominal, each with four starting phases. The 3.333 MHz sweep uses nine starting phases. Additional fixed tests drive both pulses at their minimum together (187.080/187.080 ns and 96/195 ns, low/high).
+
+Setup measures from the last TDO data or enable change to the next rising TCK edge. Hold measures from the preceding rising edge to that change. These are digital pin intervals in RTL simulation. A physical board adds pad, wiring and host timing requirements.
+
+At 3.333 MHz with a 100 ns low pulse, the SRAM waveform shows this sequence at the smallest observed setup interval.
+
+| Sweep time (ns) | Relative time (ns) | Signal activity |
+| ---: | ---: | --- |
+| 3,808,814.315 | 0 | TCK falls. The host presents TMS and TDI. |
+| 3,808,880.972 | 66.657 | TDO changes, leaving 33.343 ns before sampling. |
+| 3,808,914.315 | 100 | The host samples TDO on rising TCK. |
+
+To inspect the waveform, run `COCOTB_TEST_FILTER='test_jtag_idcode_60mhz$' make -B` in `test/` from a POSIX shell. Open `tb.fst` and display `clk`, `uio_in[0]` (TCK), `uio_in[1]` (TMS), `uio_in[2]` (TDI), `uio_out[3]` (TDO) and `uio_oe[3]`. This test includes the 1 MHz reference, symmetric limit and 2.5 MHz variation runs. The standalone sweep below also covers asymmetric clocks.
+
+To reproduce the boundary sweep from the repository root, run the following with the test filter cleared. The runner stores results in a separate `jtag_sweep` subdirectory for each memory implementation.
+
+```sh
+python test/jtag_sweep.py
+python test/jtag_sweep.py --sram-model-dir PATH
+```
+
+In PowerShell, set `$env:WAVES = '1'` before the SRAM sweep to capture `test/sim_build/rtl-sram/jtag_sweep/tb.fst`. Afterwards, run `Remove-Item Env:WAVES` to disable waveform capture for later runs.
+
+### Randomized JTAG scans
+
+The host models the selected register as a 4-bit instruction register, 32-bit IDCODE register or 1-bit BYPASS register. It compares every shifted TDO bit with the model and checks that the target releases TDO outside the shift states. Each test uses a fixed seed to replay the same traffic on both memory variants.
+
+| Test in `test.py` | Seed | Coverage |
+| --- | --- | --- |
+| `test_jtag_randomized_scans_60mhz` | `0x5CA1` | All 16 instruction values in shuffled order, each followed by three data scans in one upload. Only the last four shifted bits select the instruction. |
+| `test_jtag_pause_resume_60mhz` | `0xA115E` | Pause before the first bit, between instruction bits and around the 32- and 64-bit boundaries. Vary TDI during pauses and alternate IDCODE and BYPASS without returning to Idle. |
+| `test_jtag_interrupted_scans_60mhz` | `0xAB07` | Reset during Shift, Pause and Exit2 for all three scan paths. Check IDCODE recovery, early instruction updates and fresh capture after short data scans. |
 
 ### Ethernet checkpoints
 

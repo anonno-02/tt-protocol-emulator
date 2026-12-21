@@ -1,8 +1,8 @@
 # Demos and bench guide
 
-[Project overview](../README.md) · [Instruction reference](isa.md) · [Verification](../test/README.md) · [USB simulation guide](usb.md) · [Ethernet simulation guide](ethernet.md)
+[Project overview](../README.md) · [Instruction reference](isa.md) · [Verification](../test/README.md) · [USB simulation guide](usb.md) · [Ethernet simulation guide](ethernet.md) · [CAN simulation guide](can.md)
 
-The demos below have been verified in digital simulation. Physical board and Arduino bench checks are pending. The included MicroPython loader sets the project clock to 20 MHz. The 60 MHz SWD, hardware-burst SPI, buffered USB and Ethernet results use a separate simulation clock.
+The demos below have been verified in digital simulation. Physical board and Arduino bench checks are pending. The included MicroPython loader sets the project clock to 20 MHz. The 60 MHz JTAG, SWD, CAN, 1-Wire, hardware-burst SPI, buffered USB and Ethernet results use a separate simulation clock.
 
 ## Generate an upload file
 
@@ -19,6 +19,10 @@ python test/spi_program.py 0x96 0x35 > spi.nibbles
 python test/spi_program.py 0x96,0xA7 0x35,0xC2 --mode 3 > spi_packet.nibbles
 python test/spi_program.py 0x96,0x00,0xA7 0x35,0xFF,0xC2 --mode 3 --core-mhz 60 --hardware-burst > spi_burst.nibbles
 python test/swd_program.py > swd_idcode.nibbles
+python test/jtag_program.py --idcode 0x1A2B3C4D > jtag.nibbles
+python test/can_program.py 0x123 0x55 0xAA --bitrate 500000 > can.nibbles
+python test/can_program.py --receive --bitrate 500000 > can_rx.nibbles
+python test/onewire_program.py --sensor --serial 0123456789ab --temperature-raw 400 > ds18b20_sensor.nibbles
 python test/ps2_program.py 0x1C 0xF0 0x1C > ps2.nibbles
 python test/usb_ls_buffered_control_program.py > usb_control.nibbles
 python test/ethernet_program.py --receive 64 --local-mac 02:13:57:9b:df:24 > ethernet_mac.nibbles
@@ -47,6 +51,15 @@ py -3 test/tmp117_program.py --scenario examples/fan_cycle.toml | Set-Content -E
 | Extended upload at 60 MHz | Instruction words | Buffer bytes |
 | --- | ---: | ---: |
 | SWD IDCODE responder | 20 | 37 |
+| [JTAG TAP](#jtag-tap) | 105 | 32 preloaded, 64 at runtime |
+| [DS18B20 combined sensor](#ds18b20-function-commands) | 253 | 36 |
+| [DS18B20 1-Wire ROM only](#1-wire-ds18b20) | 106 | 8 |
+| [Classic CAN transmitter](can.md#classic-can-transmit) | 6 | Up to 17 |
+| [Classic CAN receiver](can.md#classic-can-receive) | 64 | 17 captured, zero preloaded |
+| [CAN on-chip transmitter](can.md#classic-can-on-chip-framing) | 176 | 33 |
+| [CAN on-chip checked receiver](can.md#classic-can-on-chip-framing) | 252 | 48 |
+| [CAN active transmitter](can.md#classic-can-active-transactions) | Varies with frame | 0 |
+| [CAN active receiver](can.md#classic-can-active-transactions) | 238 | 62 |
 | [USB control responder](usb.md#reusable-endpoint-zero-control-responder) | 256 | 60 |
 | [Ethernet configurable MAC responder](ethernet.md#ethernet-configurable-mac-responder) | 256 | 64 |
 
@@ -62,6 +75,9 @@ Use a USB-connected Tiny Tapeout ETR demo board with Vicarius (`tt_um_top_ggly_f
 | TMP117 | Controller SDA to `uio[0]` and SCL to `uio[1]`, with pull-ups to 3.3 V. Use a level shifter with a 5 V controller. |
 | SPI | MOSI, MISO, SCK, and active-low CS on `uio[0]` through `uio[3]`, respectively. Pull CS up to 3.3 V. Optional match monitor on `uio[4]`. |
 | SWD IDCODE | Host SWCLK on `uio[0]` and bidirectional SWDIO on `uio[1]`. |
+| JTAG TAP | Host drives TCK, TMS and TDI on `uio[0]`, `uio[1]` and `uio[2]`. Read TDO on `uio[3]`. |
+| DS18B20 1-Wire | DQ on `uio[0]` with a pull-up, optional selection status on `uio[1]`. The sensor upload uses `uio[5:6]` for locally driven CRC feedback. Leave both externally undriven. |
+| Classic CAN | TXD on `uio[0]`, RXD on `uio[1]`, DONE on `uio[2]`, RX READY on `uio[3]`, readback on `uio[4]`. |
 | PS/2 | DATA on `uio[0]` and CLOCK on `uio[1]`. Pull both lines up and use a voltage-compatible receiver or level shifter. |
 
 ## Load and run
@@ -99,6 +115,62 @@ The startup and fan images keep serving requests across STOP conditions. They ac
 
 After loading the fan image, run or reset the [Arduino sketch](../examples/tmp117_fan/tmp117_fan.ino). It uses the Adafruit TMP117 library for startup, then requests 400 kHz from Wire for polling. The built-in LED represents the fan. The script reports 25 °C, then 80 °C at three seconds, then 25 °C at six seconds, measured from the first completed reading. At the sketch's 50 °C threshold, the LED goes off → on → off. Open the serial monitor at 115200 baud to see the readings.
 
+### 1-Wire DS18B20
+
+The [1-Wire generator](../test/onewire_program.py) creates a DS18B20 ROM with family code `0x28`, a configurable six-byte serial number and a Dallas CRC-8. The combined sensor upload supports discovery and function commands on the same target. Use a 60 MHz core, an externally pulled-up DQ line on `uio[0]` and a common ground. DQ is open drain and the firmware releases it for logic one. The smaller ROM-only upload remains available for discovery-only tests.
+
+```sh
+python test/onewire_program.py --sensor --serial 0123456789ab > ds18b20_sensor.nibbles
+python test/onewire_program.py --sensor --serial 0123456789ab --alarm > ds18b20_alarm.nibbles
+python test/onewire_program.py --serial 0123456789ab > ds18b20_rom.nibbles
+```
+
+With the default serial, Read ROM returns `28 01 23 45 67 89 AB 33` in wire byte order.
+
+| Bus operation | Nominal timing |
+| --- | ---: |
+| Master reset low | 480 µs minimum |
+| Device reset qualification | ROM-only: 112 timer ticks (about 477.87 µs). Combined: software counter, qualified within 480 µs. |
+| Presence delay after release | 30 µs |
+| Presence low pulse | 120 µs |
+| Master-write sampling point | 30 µs after slot start |
+| Device read-zero low pulse | 45 µs |
+
+The reset qualifiers distinguish a reset from standard data slots. The combined firmware preserves the elapsed timer for an active conversion while it checks low-pulse duration. A qualified reset during a ROM or function transaction releases the device from that transaction and starts a new presence sequence.
+
+| ROM opcode | Behavior |
+| --- | --- |
+| `0x33` Read ROM | Sends the complete 64-bit ROM LSB first. |
+| `0x55` Match ROM | Compares all eight bytes and selects the addressed device. |
+| `0xCC` Skip ROM | Selects the device directly. |
+| `0xF0` Search ROM | Sends each ROM bit and its complement, then samples the master's branch choice. A mismatch withdraws the device until reset. |
+| `0xEC` Alarm Search | Same search sequence if the image was generated with `--alarm`; otherwise releases DQ until reset. |
+
+The optional `uio[1]` SELECTED output indicates that Read ROM, Match ROM or Skip ROM has completed successfully. After a search, reset the bus and select the discovered address with Match ROM before sending a function command. [DS18B20 datasheet](https://www.analog.com/media/en/technical-documentation/data-sheets/DS18B20.pdf)
+
+#### DS18B20 function commands
+
+Generate the externally powered, single-device sensor image at 60 MHz. Temperature is specified as a signed integer in units of 1/16 °C (e.g. `400` is 25 °C, `-161` is −10.0625 °C).
+
+```sh
+python test/onewire_program.py --sensor --temperature-raw 400 > ds18b20_sensor.nibbles
+```
+
+This image supports all five ROM commands and all six function commands in 253 words and 36 data bytes. Paired scratch-register initialization and a shared eight-byte bit-count table reduce instruction usage. Its software reset qualifier leaves the hardware elapsed timer available for conversions. The CRC calculation samples its own constant low/high outputs on `uio[5]` and `uio[6]`. Leave these pins externally undriven. DQ remains open drain.
+
+| Function opcode | Behavior |
+| --- | --- |
+| `0x44` Convert T | Start the conversion timer and return busy (0) until ready (1) on read slots. |
+| `0xBE` Read Scratchpad | Return nine bytes, including the calculated Dallas CRC-8. |
+| `0x4E` Write Scratchpad | Write TH, TL and configuration, preserving the prescribed reserved configuration bits. |
+| `0x48` Copy Scratchpad | Save TH, TL and configuration to the writable shadow buffer. |
+| `0xB8` Recall E² | Restore the three saved bytes and report ready on read slots. |
+| `0xB4` Read Power Supply | Return 1, indicating externally powered operation. |
+
+The initial scratchpad contains `50 05 4B 46 7F FF 0C 10` (85 °C power-up value) followed by the calculated CRC-8. Busy polling or reset recovery commits the configured temperature after the conversion interval expires, with unused fractional bits cleared according to the selected resolution. The default nominal conversion delays are 93.75, 187.5, 375 and 750 ms at 9, 10, 11 and 12 bits, rounded to 256-core-clock timer ticks. `--conversion-us` scales the 12-bit interval for accelerated simulation. Scratchpad CRC is recalculated during reset recovery before the next ROM command. The host should complete conversion polling or wait the full conversion interval before starting the reset for Read Scratchpad.
+
+Copy and Recall use a volatile RAM shadow and complete immediately. Their values persist across 1-Wire bus resets. A new upload or ASIC reset restores the original image. Alarm Search eligibility is configured at upload with `--alarm`; temperature-dependent alarm evaluation is outside the demonstrated command behavior. The emulator represents a programmed sensor reading, supports external power only, and requires a fresh bus reset before the next function command. Physical parasite-power and multidrop bench testing remain pending.
+
 ### SPI
 
 The hardware-burst example requires the revised transfer datapath and a 60 MHz core clock. It uses 23 instruction slots for three bytes and runs at 100 kHz with the command above. The pin mapping and chip-select wiring match the software exchange. The program compares the captured reply after it releases chip select.
@@ -117,6 +189,25 @@ The software SPI program sends bytes MSB-first at 100 kHz within each byte. It a
 The upload replies to a DP address-zero read with ACK OK, the 32-bit IDCODE LSB first, and even data parity. The default fixture ID is `0x2BA01477`. Use `--idcode` to select a different fixture. The program checks the full request byte, including request parity. An invalid request leaves SWDIO released and halts the program.
 
 Cocotb exercises raw SWD read transactions after upload with a 60 MHz core and a 1 MHz host clock. It checks the one-clock turnaround in each direction, consecutive reads, and response parity for IDs with both even and odd numbers of set bits. The fixture starts in SWD mode and serves only IDCODE reads. [Arm Debug Interface Architecture Specification, SWD](https://documentation-service.arm.com/static/622222b2e6f58973271ebc21#page=114)
+
+### JTAG TAP
+
+The [uploaded TAP](../test/jtag_program.py) uses a four-bit instruction register. The default IDCODE is the synthetic value `0x1A2B3C4D`. Use `--idcode` to select a 32-bit value with bit 0 set.
+
+For a **60 MHz core**, start with a **2.5 MHz TCK** at 50% duty (200 ns low, 200 ns high). A host with independent pulse controls can also use **3.333 MHz** (100 ns low, 200 ns high). These are digital simulation targets. The supplied board loader defaults to 20 MHz. [Clock sweep and timing margins](../test/README.md#jtag-clock-limits)
+
+Change TMS and TDI on falling edges, hold them through the high phase and sample TDO on rising edges. The target drives TDO after the synchronized falling edge in Shift-IR and Shift-DR and releases it on the first falling edge after exit.
+
+1. Hold TMS high for five rising edges, then low for one to enter Run-Test/Idle. Reset selects IDCODE.
+2. From Idle, send TMS `100` to enter Shift-DR. Read 32 bits LSB first. Set TMS high on the last bit, then send `10` to update and return to Idle.
+3. Send TMS `1100` to enter Shift-IR. Shift in `0xF` LSB first for BYPASS, using the same exit sequence. The captured instruction reads `0x1`.
+4. Repeat the DR scan. The first output is zero and each subsequent output is the previous TDI bit. Select instruction `0x1` or reset the TAP to restore IDCODE. Other instruction codes also select BYPASS.
+
+The lower 32 buffer bytes hold the IDCODE bits. The upper 32 retain incoming bits for scans longer than 32 clocks. The demo covers the two scan instructions above. [TAP state transitions](https://onlinedocs.microchip.com/oxy/GUID-74F8229E-4C43-4FA0-BE7D-1AA303C6F8A4-en-US-6/GUID-4A877CE6-1E9A-4679-BE1B-11E7C5C25C31.html) · [BYPASS behavior](https://onlinedocs.microchip.com/oxy/GUID-74F8229E-4C43-4FA0-BE7D-1AA303C6F8A4-en-US-6/GUID-897A63B1-2807-4F4E-9A78-09FDE273192F.html)
+
+### Classic CAN
+
+The six CAN firmware images cover timed TX/RX, on-chip CRC-15 and stuffing, live ACK, arbitration and error flags at 500 kbit/s and 1 Mbit/s. The [CAN simulation guide](can.md) has the upload commands, pin assignments, result formats and scope.
 
 ### PS/2
 

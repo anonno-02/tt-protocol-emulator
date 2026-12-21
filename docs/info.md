@@ -20,12 +20,15 @@ Run the repository's cocotb suite with Icarus Verilog. The testbench uploads pro
 | --- | --- |
 | UART | 115200 baud, 8N1 transmit and echo. A low stop bit raises the framing-error output. |
 | TMP117 | ID `0x0117`, soft reset, and `Data_Ready` at 100 and 400 kHz. The fan scenario steps through 25, 80, and 25 °C. |
+| DS18B20 1-Wire | At 60 MHz, a 253-word upload handles five ROM commands, six sensor function commands, timed conversions, writable scratchpad and CRC-8 readback. Alarm eligibility is upload-configured. |
 | SPI | Up to ten bytes under one chip select in modes 0–3. The match output reports whether the entire reply matched. |
 | SWD | At a 60 MHz core clock and 1 MHz SWCLK, checks request parity and returns the 32-bit IDCODE with even parity. |
+| JTAG | With a 60 MHz core and 2.5 MHz TCK, five TMS-high clocks select IDCODE. A data scan returns the uploaded identifier LSB first. Instruction `0xF` selects one-bit BYPASS. |
+| Classic CAN TX/RX | At 60 MHz, generates standard frames, validates CRC and stuffing live, acknowledges valid data frames, and monitors arbitration and transmit errors at 500 kbit/s or 1 Mbit/s. |
 | PS/2 | Keyboard-to-host scan-code frames with odd parity and checked setup and hold timing. |
 | Low-speed USB | At 60 MHz, one buffered upload supports SET_ADDRESS, both 18-byte descriptors, configuration and interface requests, GET_STATUS, tested retransmissions and idle bus reset. |
 | Ethernet Manchester TX/RX | At 60 MHz, a reusable 256-word responder on `uio[0]` handles complete 64-byte frames at 10 Mbit/s, filters an uploaded local MAC, accepts arbitrary source MACs, validates the received FCS, exchanges addresses and generates a fresh reply FCS. |
 
 For a board demonstration, generate a program, connect the analyzer or controller, and upload the frame with the MicroPython loader. The board procedure awaits physical bench verification.
 
-[Verification and reproduction commands](https://github.com/anonno-02/tt-protocol-emulator/tree/main/test) · [Demo-board wiring and upload steps](https://github.com/anonno-02/tt-protocol-emulator/blob/main/docs/bench.md) · [USB simulation guide](https://github.com/anonno-02/tt-protocol-emulator/blob/main/docs/usb.md) · [Ethernet simulation guide](https://github.com/anonno-02/tt-protocol-emulator/blob/main/docs/ethernet.md)
+[Verification and reproduction commands](https://github.com/anonno-02/tt-protocol-emulator/tree/main/test) · [Demo-board wiring and upload steps](https://github.com/anonno-02/tt-protocol-emulator/blob/main/docs/bench.md) · [USB simulation guide](https://github.com/anonno-02/tt-protocol-emulator/blob/main/docs/usb.md) · [Ethernet simulation guide](https://github.com/anonno-02/tt-protocol-emulator/blob/main/docs/ethernet.md) · [CAN simulation guide](https://github.com/anonno-02/tt-protocol-emulator/blob/main/docs/can.md)

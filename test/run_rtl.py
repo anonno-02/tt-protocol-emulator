@@ -7,7 +7,7 @@ from cocotb_tools.check_results import get_results
 from cocotb_tools.runner import get_runner
 
 
-def main():
+def main(test_module="test"):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--sram-model-dir", type=Path, help="Directory containing the two IHP SRAM Verilog models.")
     args = parser.parse_args()
@@ -23,6 +23,8 @@ def main():
             "RM_IHPSG13_1P_256x32_c2_bm_bist.v",
         ))
         defines = {"VICARIUS_INSTRUCTION_SRAM": 1, "FUNCTIONAL": 1, "SIM": 1}
+    if test_module != "test":
+        build_dir = build_dir / test_module
     runner = get_runner("icarus")
     runner.build(
         sources=sources,
@@ -32,7 +34,7 @@ def main():
     )
     results = runner.test(
         hdl_toplevel="tb",
-        test_module="test",
+        test_module=test_module,
         test_dir=build_dir,
         results_xml=build_dir / "results.xml",
     )

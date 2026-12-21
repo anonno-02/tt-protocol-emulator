@@ -9,10 +9,13 @@
 | [Reusable low-speed USB endpoint-zero responder](usb.md#reusable-endpoint-zero-control-responder) | 256 | 60 |
 | [10 Mbit/s Ethernet configurable MAC responder](ethernet.md#ethernet-configurable-mac-responder) | 256 | 64 |
 | [20 MHz scripted USB compatibility sequence](usb.md#generate-an-upload-file) | 256 | 64 |
+| [JTAG TAP with IDCODE and BYPASS](bench.md#jtag-tap) | 105 | 32 preloaded, 64 at runtime |
+| [Classic CAN live receiver](can.md#classic-can-active-transactions) | 238 | 62 |
+| [Combined DS18B20 1-Wire sensor](bench.md#ds18b20-function-commands) | 253 | 36 |
 
-All three run on the same frozen RTL. [ISA](isa.md)
+All run on the same frozen RTL. [ISA](isa.md)
 
-The 60 MHz SRAM build of `9b23dc76` passed Tiny Tapeout precheck. Across the three corners, the worst post-route setup and hold slack were +0.4200 ns and +0.1121 ns, and the maximum-slew violation count was zero. The local regression passed 87 RTL tests per instruction-memory variant. [Frozen build and corner results](../test/README.md#framed-buffered-rtl-freeze-at-60-mhz)
+The 60 MHz SRAM build of `9b23dc76` passed Tiny Tapeout precheck. Across the three corners, the worst post-route setup and hold slack were +0.4200 ns and +0.1121 ns, and the maximum-slew violation count was zero. The local regression passed 109 RTL tests per instruction-memory variant. [Frozen build and corner results](../test/README.md#framed-buffered-rtl-freeze-at-60-mhz)
 
 Jane Street asks for post-fabrication programmability. UART, SPI, and I²C are the starting point. Low-speed USB and 10 Mbit/s Ethernet are stretch targets. The design must fit the IHP CMOS5L 8×4 shuttle allocation and pass the Tiny Tapeout flow. [Competition rules and FAQ](https://blog.janestreet.com/protocol-emulator-asic-competition/) · [Tiny Tapeout constraints](https://tinytapeout.com/competitions/jane-street-tt-protocol-emulator/)
 
@@ -54,11 +57,62 @@ External-clock transfers use synchronized edges to shift and sample buffered dat
 
 The SWD IDCODE responder uses the same RTL as the SPI demo. Its 20-word upload uses indexed reads to stream ACK, IDCODE, and even parity from a 37-byte table. Cocotb checks request parity and both turnarounds at a 60 MHz core clock with a 1 MHz host clock. [SWD demo](bench.md#swd-idcode)
 
+The JTAG firmware encodes TAP states as branch destinations. It keeps the uploaded identifier in the lower half of the data buffer and uses the upper half to delay incoming TDI by 32 bits. The longest path occurs every 32 shifts when the buffer cursors wrap. At a 60 MHz core, allocating more time to TCK high allows a faster scan clock. [JTAG clock limits](../test/README.md#jtag-clock-limits)
+
 ## 3. Grow capability with measured protocol milestones
 
 **Low-speed USB.** The buffered datapath handles NRZI, bit stuffing, CRC5 and CRC16, RX clock recovery, and SYNC/PID and EOP framing. A 256-word control responder uses 60 buffer bytes and supports repeated standard endpoint-zero requests, including variable-length descriptor reads, configuration, interface, and GET_STATUS. It handles the tested retransmissions and idle bus reset. The twelve final simulation checkpoints cover these features at 60 MHz. Physical USB, reset during all blocking transfers, and broader Chapter 9 coverage remain separate work. [Buffered control responder](usb.md#reusable-endpoint-zero-control-responder) · [RTL freeze](../test/README.md#framed-buffered-rtl-freeze-at-60-mhz)
 
 **10 Mbit/s Ethernet.** The frozen RTL transmits digital Manchester symbols with a three-clock half-bit at 60 MHz. The 224-word full-frame transmitter generates the FCS and streams 72 wire bytes (preamble, SFD and a 64-byte frame) in 57.6 µs. A reusable 256-word responder filters a configured local MAC, accepts arbitrary source MAC, type and 46-byte payload values, checks the incoming FCS, exchanges addresses and computes the reply FCS. A compact CRC workspace uses the original FCS field while preserving the variable source MAC. A marker-driven serial loop streams all 64 raw reply bytes. Tests cover multiple local/source addresses, successive transactions, ±1.5% bit-period drift, 6 ns edge jitter and rejection of wrong-address and corrupted frames. The previous fixed-MAC program retains optional payload edits. Larger frames, combined response policies, processing latency and physical 10BASE-T signaling remain future checkpoints. [Full-frame TX](ethernet.md#ethernet-full-frame-transmission) · [Preamble and SFD](ethernet.md#ethernet-preamble-and-start-frame-delimiter) · [Configurable MAC responder](ethernet.md#ethernet-configurable-mac-responder) · [Tiny Tapeout board and external electronics](https://tinytapeout.com/competitions/jane-street-tt-protocol-emulator/#pins-speed-and-the-board)
+
+**Classic CAN.** The raw programs demonstrate standard 11-bit data frames at 500 kbit/s and 1 Mbit/s. Firmware implements on-chip CRC-15 and stuffing in separate TX and RX images. A four-chunk, table-driven CRC update takes 21 core clocks, enabling the live receiver to check CRC and assert ACK within the frame at both rates. The 238-word receiver uses 62 bytes, and the pre-encoded active transmitter checks arbitration and transmit errors. Cocotb exercises all DLC values and corrupted CRC, stuffing and trailer fields. The single-transaction demonstrations use SOF-referenced timing. Continuous resynchronization, retries and error confinement are further work. [CAN simulation guide](can.md) · [Verification](../test/README.md#classic-can-verification)
+
+**1-Wire DS18B20.** The combined 253-word image implements five ROM commands and six sensor function commands at standard speed using 36 buffer bytes for ROM, scratchpad, configuration shadow, temperature values and a bit-count table. It supports discovery, addressed scratchpad access, timed conversion and Dallas CRC-8 generation on the same upload. All six 1-Wire tests passed in both 109-test regressions at 60 MHz. Alarm Search eligibility is upload-configured, and the memory shadow is volatile. The smaller ROM-only image remains available. [Firmware and pin guide](bench.md#1-wire-ds18b20) · [Verification](../test/README.md#1-wire-checkpoints)
+
+## Protocol development roadmap
+
+The target is 25 demonstrated protocol families on the frozen, 60 MHz architecture. UART, I²C, SPI, PS/2, SWD, low-speed USB and 10 Mbit/s Ethernet are the seven baseline demonstrations. JTAG, Classic CAN and 1-Wire have since brought the total to **10 verified families**. The remaining fifteen are implementation targets whose feasibility must be established against the instruction, memory and timing budgets.
+
+| Phase | Demonstration target | Target cumulative total | Status |
+| --- | --- | ---: | --- |
+| Named protocols | JTAG and Classic CAN | 9 | Verified |
+| Sensors and peripherals | 1-Wire, DHT11/DHT22, I²S, WS2812B, APA102, SENT | 15 | In progress (10 verified) |
+| Industrial and automotive | LIN, Modbus RTU, DMX512, DALI, PROFIBUS-style framing, Wiegand | 21 | Planned |
+| Additional interfaces | MIDI, NEC infrared, MDIO, Microwire | 25 | Planned |
+
+| Priority | Protocol | Demonstration scope | Status |
+| ---: | --- | --- | --- |
+| 1 | JTAG | TAP, IDCODE, BYPASS, scans, pause/resume and timing | Verified |
+| 2 | Classic CAN | Standard frames, stuffing, CRC-15, live ACK, arbitration and error detection | Verified |
+| 3 | 1-Wire | DS18B20 discovery, selection, memory commands, temperature conversion and CRC-8 | Verified |
+| 4 | DHT11/DHT22 | Configurable temperature and humidity response and checksum | Next |
+| 5 | I²S | Stereo audio transmission and reception | Planned |
+| 6 | WS2812B | Programmable RGB LED data stream | Planned |
+| 7 | APA102 | Clocked RGB LED frames | Planned |
+| 8 | SENT | Automotive sensor pulse encoding and CRC | Planned |
+| 9 | LIN | Break, synchronization, protected identifier and checksum | Planned |
+| 10 | Modbus RTU | Addressed register responder and CRC-16 | Planned |
+| 11 | DMX512 | Break, start code and selected lighting channels | Planned |
+| 12 | DALI | Manchester-coded lighting commands and responses | Planned |
+| 13 | PROFIBUS-style UART framing | Selected telegram exchange and parity | Planned |
+| 14 | Wiegand | 26-bit and 34-bit access-control formats and parity | Planned |
+| 15 | MIDI | Note events, running status and serial timing | Planned |
+| 16 | NEC infrared | Command encoding, decoding and repeat frames | Planned |
+| 17 | MDIO | Clause 22 PHY register reads and writes | Planned |
+| 18 | Microwire | EEPROM-style command and data exchange | Planned |
+
+The next development milestone is the DHT11/DHT22 sensor responder. Each protocol is verified using a pin-level cocotb model and measured instruction and buffer budgets. A completed protocol is followed by the full regression on both instruction-memory variants and updated documentation. The planned demonstrations have specified scopes, and several protocols share underlying signaling mechanisms. Physical bench verification and broader protocol compliance require separate evidence.
+
+### Verification and release cadence
+
+| Milestone | Verification |
+| --- | --- |
+| Individual firmware feature | Targeted local cocotb tests |
+| Completed protocol | Full local RTL regression on both memory variants, assembler checks, and documentation |
+| Completed development phase | Main-branch GitHub build, GDS, precheck, gate-level simulation and documentation |
+| Final submission | Consolidated verification, timing and signoff review |
+
+The full 60 MHz SRAM GDS workflow runs on every push to `main`. The latest published gate-level suite at `16634b5` covered 87 tests. The newer 109-test local regression includes JTAG, Classic CAN and 1-Wire. [Verification results](../test/README.md#current-verification-status) · [Workflow](../.github/workflows/gds.yaml)
 
 ## Release decision
 
