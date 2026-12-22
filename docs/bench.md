@@ -2,7 +2,7 @@
 
 [Project overview](../README.md) · [Instruction reference](isa.md) · [Verification](../test/README.md) · [USB simulation guide](usb.md) · [Ethernet simulation guide](ethernet.md) · [CAN simulation guide](can.md)
 
-The demos below have been verified in digital simulation. Physical board and Arduino bench checks are pending. The included MicroPython loader sets the project clock to 20 MHz. The 60 MHz JTAG, SWD, CAN, 1-Wire, hardware-burst SPI, buffered USB and Ethernet results use a separate simulation clock.
+These demos run individually on Vicarius V0.5 and have been verified in digital simulation. Physical board and Arduino bench checks are pending. The included MicroPython loader sets the project clock to 20 MHz. The 60 MHz JTAG, SWD, CAN, 1-Wire, DHT, hardware-burst SPI, buffered USB and Ethernet results use a separate simulation clock.
 
 ## Generate an upload file
 
@@ -23,6 +23,7 @@ python test/jtag_program.py --idcode 0x1A2B3C4D > jtag.nibbles
 python test/can_program.py 0x123 0x55 0xAA --bitrate 500000 > can.nibbles
 python test/can_program.py --receive --bitrate 500000 > can_rx.nibbles
 python test/onewire_program.py --sensor --serial 0123456789ab --temperature-raw 400 > ds18b20_sensor.nibbles
+python test/dht_program.py --model dht22 --humidity-tenths 658 --temperature-tenths -123 > dht22.nibbles
 python test/ps2_program.py 0x1C 0xF0 0x1C > ps2.nibbles
 python test/usb_ls_buffered_control_program.py > usb_control.nibbles
 python test/ethernet_program.py --receive 64 --local-mac 02:13:57:9b:df:24 > ethernet_mac.nibbles
@@ -54,6 +55,7 @@ py -3 test/tmp117_program.py --scenario examples/fan_cycle.toml | Set-Content -E
 | [JTAG TAP](#jtag-tap) | 105 | 32 preloaded, 64 at runtime |
 | [DS18B20 combined sensor](#ds18b20-function-commands) | 253 | 36 |
 | [DS18B20 1-Wire ROM only](#1-wire-ds18b20) | 106 | 8 |
+| [DHT11/DHT22](#dht11-and-dht22) | 161 | 52 |
 | [Classic CAN transmitter](can.md#classic-can-transmit) | 6 | Up to 17 |
 | [Classic CAN receiver](can.md#classic-can-receive) | 64 | 17 captured, zero preloaded |
 | [CAN on-chip transmitter](can.md#classic-can-on-chip-framing) | 176 | 33 |
@@ -77,6 +79,7 @@ Use a USB-connected Tiny Tapeout ETR demo board with Vicarius (`tt_um_top_ggly_f
 | SWD IDCODE | Host SWCLK on `uio[0]` and bidirectional SWDIO on `uio[1]`. |
 | JTAG TAP | Host drives TCK, TMS and TDI on `uio[0]`, `uio[1]` and `uio[2]`. Read TDO on `uio[3]`. |
 | DS18B20 1-Wire | DQ on `uio[0]` with a pull-up, optional selection status on `uio[1]`. The sensor upload uses `uio[5:6]` for locally driven CRC feedback. Leave both externally undriven. |
+| DHT11/DHT22 | DATA on `uio[0]` with a pull-up. The host and target both release the line for logic high. |
 | Classic CAN | TXD on `uio[0]`, RXD on `uio[1]`, DONE on `uio[2]`, RX READY on `uio[3]`, readback on `uio[4]`. |
 | PS/2 | DATA on `uio[0]` and CLOCK on `uio[1]`. Pull both lines up and use a voltage-compatible receiver or level shifter. |
 
@@ -170,6 +173,29 @@ This image supports all five ROM commands and all six function commands in 253 w
 The initial scratchpad contains `50 05 4B 46 7F FF 0C 10` (85 °C power-up value) followed by the calculated CRC-8. Busy polling or reset recovery commits the configured temperature after the conversion interval expires, with unused fractional bits cleared according to the selected resolution. The default nominal conversion delays are 93.75, 187.5, 375 and 750 ms at 9, 10, 11 and 12 bits, rounded to 256-core-clock timer ticks. `--conversion-us` scales the 12-bit interval for accelerated simulation. Scratchpad CRC is recalculated during reset recovery before the next ROM command. The host should complete conversion polling or wait the full conversion interval before starting the reset for Read Scratchpad.
 
 Copy and Recall use a volatile RAM shadow and complete immediately. Their values persist across 1-Wire bus resets. A new upload or ASIC reset restores the original image. Alarm Search eligibility is configured at upload with `--alarm`; temperature-dependent alarm evaluation is outside the demonstrated command behavior. The emulator represents a programmed sensor reading, supports external power only, and requires a fresh bus reset before the next function command. Physical parasite-power and multidrop bench testing remain pending.
+
+### DHT11 and DHT22
+
+The [DHT generator](../test/dht_program.py) builds a sensor responder using 161 instruction words and 52 buffer bytes on the frozen 60 MHz RTL. Use an external pull-up on `uio[0]` and a common ground. The target only pulls the data line low or releases it. The host initiates each reading by pulling the line low and then releasing it. The firmware ignores short starts and abandons a response when the host reasserts low during the turnaround interval. It rearms after completing a frame or detecting an interrupted start.
+
+```sh
+python test/dht_program.py --model dht11 --humidity-tenths 552 --temperature-tenths 247 > dht11.nibbles
+python test/dht_program.py --model dht22 --humidity-tenths 658 --temperature-tenths -123 > dht22.nibbles
+```
+
+The examples represent 55.2% RH at 24.7 °C and 65.8% RH at −12.3 °C. The first four bytes define the reading. The fifth byte is calculated on-chip as their sum modulo 256, using two nibble registers and indexed lookup tables. The payload is sent most significant bit first.
+
+| Operation | Nominal timing |
+| --- | ---: |
+| DHT11 host start low | 18 ms minimum |
+| DHT22 host start low | 0.8 ms minimum |
+| Sensor response delay | 30 µs |
+| Sensor preamble low / released | 80 / 80 µs |
+| Each data bit low | 50 µs |
+| Zero / one data high | 26 / 70 µs |
+| Trailing low | 50 µs |
+
+The start qualifier uses the 256-clock timer granularity (about 4.27 µs at 60 MHz). The five tests passed on both instruction-memory variants, covering repeated reads with the same upload, host start widths and phase variations, interrupted turnaround, encoding boundaries and checksum overflow. The uploaded reading is fixed, so the emulator does not model physical sensor conversion or enforce a sensor sampling interval. [DHT11 product manual](https://media.digikey.com/pdf/Data%20Sheets/Adafruit%20PDFs/DHT11_ProdManual.pdf) · [AM2302/DHT22 product manual](https://www.makerhero.com/img/files/download/DHT22-AM2302-Datasheet.pdf) · [Verification and waveform results](../test/README.md#dht11-and-dht22-verification)
 
 ### SPI
 

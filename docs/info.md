@@ -1,6 +1,6 @@
 ## How it works
 
-Vicarius is a programmable digital I/O engine for Tiny Tapeout. It executes up to **256 uploaded 24-bit instructions** and stores up to **64 bytes of packet data**. Programs can sample or update the eight bidirectional pins, wait for edges, or run buffered transfers. The frozen buffered RTL passed the 60 MHz SRAM build, post-route setup, hold and slew checks, and Tiny Tapeout precheck.
+Vicarius V0.5 is a programmable digital I/O engine for Tiny Tapeout. It executes up to **256 uploaded 24-bit instructions** and stores up to **64 bytes of packet data**. Programs can sample or update the eight bidirectional pins, wait for edges, or run buffered transfers. The frozen buffered RTL passed the 60 MHz SRAM build, post-route setup, hold and slew checks, and Tiny Tapeout precheck.
 
 | Interface | Pins | Purpose |
 | --- | --- | --- |
@@ -21,6 +21,7 @@ Run the repository's cocotb suite with Icarus Verilog. The testbench uploads pro
 | UART | 115200 baud, 8N1 transmit and echo. A low stop bit raises the framing-error output. |
 | TMP117 | ID `0x0117`, soft reset, and `Data_Ready` at 100 and 400 kHz. The fan scenario steps through 25, 80, and 25 °C. |
 | DS18B20 1-Wire | At 60 MHz, a 253-word upload handles five ROM commands, six sensor function commands, timed conversions, writable scratchpad and CRC-8 readback. Alarm eligibility is upload-configured. |
+| DHT11/DHT22 | At 60 MHz, a 161-word upload responds to model-specific host starts with a configurable 40-bit measurement and calculated checksum. Repeated reads and recovery from interrupted turnaround are verified. |
 | SPI | Up to ten bytes under one chip select in modes 0–3. The match output reports whether the entire reply matched. |
 | SWD | At a 60 MHz core clock and 1 MHz SWCLK, checks request parity and returns the 32-bit IDCODE with even parity. |
 | JTAG | With a 60 MHz core and 2.5 MHz TCK, five TMS-high clocks select IDCODE. A data scan returns the uploaded identifier LSB first. Instruction `0xF` selects one-bit BYPASS. |

@@ -1,6 +1,8 @@
 # Vicarius RTL roadmap
 
-**The framed buffered RTL is the release baseline.** A burst instruction transfers bits while the instruction engine waits. The uploaded program selects responses and controls protocol state. [RTL freeze](../test/README.md#framed-buffered-rtl-freeze-at-60-mhz)
+**Vicarius V0.5 is the frozen release baseline.** A burst instruction transfers bits while the instruction engine waits. The uploaded program selects responses and controls protocol state. [RTL freeze](../test/README.md#framed-buffered-rtl-freeze-at-60-mhz)
+
+Follow the [V1.0 implementation and freeze plan](v1-plan.md) first. The [architecture study](v1-area-budget.md) targets two engines, two timing checks and four 256 × 32 SRAMs at 60 MHz on 8×4 tiles. Measure the core, each recorder alone and then both together. The event-only build is the first fallback. Only V0.5 has physical implementation results. Hold new protocol families until the hardware decision.
 
 ## Current baseline
 
@@ -12,10 +14,11 @@
 | [JTAG TAP with IDCODE and BYPASS](bench.md#jtag-tap) | 105 | 32 preloaded, 64 at runtime |
 | [Classic CAN live receiver](can.md#classic-can-active-transactions) | 238 | 62 |
 | [Combined DS18B20 1-Wire sensor](bench.md#ds18b20-function-commands) | 253 | 36 |
+| [DHT11/DHT22 sensor responder](bench.md#dht11-and-dht22) | 161 | 52 |
 
 All run on the same frozen RTL. [ISA](isa.md)
 
-The 60 MHz SRAM build of `9b23dc76` passed Tiny Tapeout precheck. Across the three corners, the worst post-route setup and hold slack were +0.4200 ns and +0.1121 ns, and the maximum-slew violation count was zero. The local regression passed 109 RTL tests per instruction-memory variant. [Frozen build and corner results](../test/README.md#framed-buffered-rtl-freeze-at-60-mhz)
+The 60 MHz SRAM build of `9b23dc76` passed Tiny Tapeout precheck. Across the three corners, the worst post-route setup and hold slack were +0.4200 ns and +0.1121 ns, and the maximum-slew violation count was zero. The local regression passed 114 RTL tests per instruction-memory variant. [Frozen build and corner results](../test/README.md#framed-buffered-rtl-freeze-at-60-mhz)
 
 Jane Street asks for post-fabrication programmability. UART, SPI, and I²C are the starting point. Low-speed USB and 10 Mbit/s Ethernet are stretch targets. The design must fit the IHP CMOS5L 8×4 shuttle allocation and pass the Tiny Tapeout flow. [Competition rules and FAQ](https://blog.janestreet.com/protocol-emulator-asic-competition/) · [Tiny Tapeout constraints](https://tinytapeout.com/competitions/jane-street-tt-protocol-emulator/)
 
@@ -69,14 +72,16 @@ The JTAG firmware encodes TAP states as branch destinations. It keeps the upload
 
 **1-Wire DS18B20.** The combined 253-word image implements five ROM commands and six sensor function commands at standard speed using 36 buffer bytes for ROM, scratchpad, configuration shadow, temperature values and a bit-count table. It supports discovery, addressed scratchpad access, timed conversion and Dallas CRC-8 generation on the same upload. All six 1-Wire tests passed in both 109-test regressions at 60 MHz. Alarm Search eligibility is upload-configured, and the memory shadow is volatile. The smaller ROM-only image remains available. [Firmware and pin guide](bench.md#1-wire-ds18b20) · [Verification](../test/README.md#1-wire-checkpoints)
 
+**DHT11/DHT22.** A 161-word image uses 52 data bytes and one open-drain pin to respond with a configurable 40-bit sensor frame. Firmware calculates the checksum from the four uploaded measurement bytes using table-driven nibble addition. Tests verify DHT11 and DHT22 start thresholds, repeated requests, start-edge timing, aborted turnaround, signed temperature and checksum boundaries. Both memory variants passed all five DHT tests at 60 MHz in the 114-test regression. The firmware reports a fixed uploaded reading. Physical conversion and minimum sampling intervals are outside the demonstrated behavior. [Firmware and pin guide](bench.md#dht11-and-dht22) · [Waveform verification](../test/README.md#dht11-and-dht22-verification)
+
 ## Protocol development roadmap
 
-The target is 25 demonstrated protocol families on the frozen, 60 MHz architecture. UART, I²C, SPI, PS/2, SWD, low-speed USB and 10 Mbit/s Ethernet are the seven baseline demonstrations. JTAG, Classic CAN and 1-Wire have since brought the total to **10 verified families**. The remaining fifteen are implementation targets whose feasibility must be established against the instruction, memory and timing budgets.
+The target is 25 demonstrated protocol families on the frozen, 60 MHz architecture. UART, I²C, SPI, PS/2, SWD, low-speed USB and 10 Mbit/s Ethernet are the seven baseline demonstrations. JTAG, Classic CAN, 1-Wire and DHT11/DHT22 have since brought the total to **11 verified families**. The remaining fourteen are implementation targets whose feasibility must be established against the instruction, memory and timing budgets.
 
 | Phase | Demonstration target | Target cumulative total | Status |
 | --- | --- | ---: | --- |
 | Named protocols | JTAG and Classic CAN | 9 | Verified |
-| Sensors and peripherals | 1-Wire, DHT11/DHT22, I²S, WS2812B, APA102, SENT | 15 | In progress (10 verified) |
+| Sensors and peripherals | 1-Wire, DHT11/DHT22, I²S, WS2812B, APA102, SENT | 15 | In progress (11 verified) |
 | Industrial and automotive | LIN, Modbus RTU, DMX512, DALI, PROFIBUS-style framing, Wiegand | 21 | Planned |
 | Additional interfaces | MIDI, NEC infrared, MDIO, Microwire | 25 | Planned |
 
@@ -85,8 +90,8 @@ The target is 25 demonstrated protocol families on the frozen, 60 MHz architectu
 | 1 | JTAG | TAP, IDCODE, BYPASS, scans, pause/resume and timing | Verified |
 | 2 | Classic CAN | Standard frames, stuffing, CRC-15, live ACK, arbitration and error detection | Verified |
 | 3 | 1-Wire | DS18B20 discovery, selection, memory commands, temperature conversion and CRC-8 | Verified |
-| 4 | DHT11/DHT22 | Configurable temperature and humidity response and checksum | Next |
-| 5 | I²S | Stereo audio transmission and reception | Planned |
+| 4 | DHT11/DHT22 | Configurable temperature and humidity response and checksum | Verified |
+| 5 | I²S | Stereo audio transmission and reception | First after freeze |
 | 6 | WS2812B | Programmable RGB LED data stream | Planned |
 | 7 | APA102 | Clocked RGB LED frames | Planned |
 | 8 | SENT | Automotive sensor pulse encoding and CRC | Planned |
@@ -101,7 +106,7 @@ The target is 25 demonstrated protocol families on the frozen, 60 MHz architectu
 | 17 | MDIO | Clause 22 PHY register reads and writes | Planned |
 | 18 | Microwire | EEPROM-style command and data exchange | Planned |
 
-The next development milestone is the DHT11/DHT22 sensor responder. Each protocol is verified using a pin-level cocotb model and measured instruction and buffer budgets. A completed protocol is followed by the full regression on both instruction-memory variants and updated documentation. The planned demonstrations have specified scopes, and several protocols share underlying signaling mechanisms. Physical bench verification and broader protocol compliance require separate evidence.
+After the [hardware freeze decision](v1-plan.md#freeze-checklist), start with I²S stereo audio transmission and reception. Follow the [ordered firmware queue](v1-plan.md#protocol-queue) and its [stretch targets](v1-plan.md#beyond-25). Each protocol is verified using a pin-level cocotb model and measured instruction and buffer budgets. A completed protocol is followed by the full regression on both instruction-memory variants and updated documentation. Physical bench verification and broader protocol compliance require separate evidence.
 
 ### Verification and release cadence
 
@@ -112,8 +117,8 @@ The next development milestone is the DHT11/DHT22 sensor responder. Each protoco
 | Completed development phase | Main-branch GitHub build, GDS, precheck, gate-level simulation and documentation |
 | Final submission | Consolidated verification, timing and signoff review |
 
-The full 60 MHz SRAM GDS workflow runs on every push to `main`. The latest published gate-level suite at `16634b5` covered 87 tests. The newer 109-test local regression includes JTAG, Classic CAN and 1-Wire. [Verification results](../test/README.md#current-verification-status) · [Workflow](../.github/workflows/gds.yaml)
+The full 60 MHz SRAM GDS workflow runs on every push to `main`. The latest published gate-level suite at `16634b5` covered 87 tests. The newer 114-test local regression includes JTAG, Classic CAN, 1-Wire and DHT. [Verification results](../test/README.md#current-verification-status) · [Workflow](../.github/workflows/gds.yaml)
 
 ## Release decision
 
-Use the frozen 60 MHz SRAM revision for release evaluation. Keep new protocol behavior in uploaded programs where the current ISA can express it. Changes to the HDL or the hardening configuration require a new build for signoff. [Competition rules](https://blog.janestreet.com/protocol-emulator-asic-competition/#the-rules)
+Keep V0.5 as the release fallback until a V1.0 candidate meets the [freeze checklist](v1-plan.md#freeze-checklist). Once a release target is selected, add protocols through uploads. Changes to the HDL or hardening configuration require a new build for signoff. [Competition rules](https://blog.janestreet.com/protocol-emulator-asic-competition/#the-rules)

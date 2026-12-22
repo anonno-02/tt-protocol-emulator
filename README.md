@@ -1,8 +1,10 @@
 # Vicarius
 
-**A programmable serial protocol engine for Tiny Tapeout.** Upload a program to control eight bidirectional pins with up to 256 instructions and 64 writable data bytes. Ten protocol families have been demonstrated in simulation on the same architecture. The framed buffered RTL passed the 60 MHz SRAM build, post-route setup, hold and slew checks, and Tiny Tapeout precheck. The test suite uses 20 MHz for legacy uploads and 60 MHz for the newer transfer demos.
+**Vicarius V0.5** is the frozen single-engine RTL. The [V1.0 design study](docs/v1-area-budget.md) targets two engines at 60 MHz on 8×4 tiles. Its proposed [dual trace](docs/v1-area-budget.md#dual-trace-architecture) would pair a protocol event log with a triggered digital waveform so a developer could inspect the pins around a missed deadline. The [Python model](tools/event_model.py) covers events and timing rules only.
 
-[Architecture and ISA](docs/isa.md) · [Protocol roadmap](docs/rtl-roadmap.md#protocol-development-roadmap) · [Demo and bench guide](docs/bench.md) · [Verification](test/README.md) · [Tiny Tapeout datasheet](docs/info.md)
+**A programmable serial protocol engine for Tiny Tapeout.** Upload a program to control eight bidirectional pins with up to 256 instructions and 64 writable data bytes. Eleven protocol families have been demonstrated in simulation on the same architecture. The framed buffered RTL passed the 60 MHz SRAM build, post-route setup, hold and slew checks, and Tiny Tapeout precheck. The test suite uses 20 MHz for legacy uploads and 60 MHz for the newer transfer demos.
+
+[V1.0 implementation and freeze plan](docs/v1-plan.md) · [Architecture and ISA](docs/isa.md) · [Protocol roadmap](docs/rtl-roadmap.md#protocol-development-roadmap) · [Demo and bench guide](docs/bench.md) · [Verification](test/README.md) · [Tiny Tapeout datasheet](docs/info.md)
 
 [USB simulation guide](docs/usb.md) · [Ethernet simulation guide](docs/ethernet.md) · [CAN simulation guide](docs/can.md)
 
@@ -20,8 +22,9 @@
 | [JTAG TAP](docs/bench.md#jtag-tap) | 2.5 MHz TCK at 50% duty | A 105-word upload implements all 16 TAP states, five-clock reset, configurable IDCODE and one-bit BYPASS. A longer high phase supports 3.333 MHz in simulation. [Timing limits](test/README.md#jtag-clock-limits) |
 | [Classic CAN TX/RX](docs/can.md#classic-can-active-transactions) | 500 kbit/s and 1 Mbit/s | Standard 11-bit data frames, on-chip encoding and checking, live CRC validation and ACK, transmit arbitration and active error flags. Separate uploads demonstrate each role. |
 | [1-Wire DS18B20](docs/bench.md#1-wire-ds18b20) | Standard speed | A single 253-word sensor upload implements all five ROM commands and six function commands, including timed conversion, writable scratchpad and on-chip CRC-8. Alarm eligibility is upload-configured. |
+| [DHT11/DHT22](docs/bench.md#dht11-and-dht22) | Single-wire pulse-width signalling | A 161-word upload returns configurable temperature and humidity measurements with on-chip checksum generation, repeated reads, model-specific start qualification and turnaround recovery. |
 
-The demos have been verified in digital simulation. Ethernet uses a single digital Manchester pin and currently handles minimum-size frames. Physical interface and board testing remain pending. The capacity revision accepts the legacy uploads used for PS/2 and USB. The framed buffered RTL is frozen at the [60 MHz SRAM checkpoint](test/README.md#framed-buffered-rtl-freeze-at-60-mhz). JTAG, Classic CAN and 1-Wire were subsequently added entirely through uploaded programs. The [protocol roadmap](docs/rtl-roadmap.md#protocol-development-roadmap) records future development targets.
+The demos have been verified in digital simulation. Ethernet uses a single digital Manchester pin and currently handles minimum-size frames. Physical interface and board testing remain pending. The capacity revision accepts the legacy uploads used for PS/2 and USB. The framed buffered RTL is frozen at the [60 MHz SRAM checkpoint](test/README.md#framed-buffered-rtl-freeze-at-60-mhz). JTAG, Classic CAN, 1-Wire and DHT11/DHT22 were subsequently added entirely through uploaded programs. The [protocol roadmap](docs/rtl-roadmap.md#protocol-development-roadmap) records future development targets.
 
 ## Quick start
 
@@ -39,20 +42,21 @@ Generate any of the following example uploads. Each generator writes the loader 
 python test/ps2_program.py 0x1C 0xF0 0x1C > ps2.nibbles
 python test/jtag_program.py --idcode 0x1A2B3C4D > jtag.nibbles
 python test/onewire_program.py --sensor --temperature-raw 400 > ds18b20.nibbles
+python test/dht_program.py --model dht22 --humidity-tenths 658 --temperature-tenths -123 > dht22.nibbles
 python test/usb_ls_buffered_control_program.py > usb_control.nibbles
 python test/ethernet_program.py --receive 64 --local-mac 02:13:57:9b:df:24 > ethernet_mac.nibbles
 python test/can_program.py --receive --active --bitrate 1000000 > can_active_rx.nibbles
 ```
 
-In Windows PowerShell, replace `> FILE` with `| Set-Content -Encoding ascii FILE`. The PS/2 example runs at 20 MHz. The JTAG, DS18B20, CAN, USB and Ethernet examples run at 60 MHz. USB and Ethernet responders use all 256 instruction slots, with 60 and 64 data bytes respectively. [Board demo catalog](docs/bench.md#generate-an-upload-file) · [Buffered USB control responder](docs/usb.md#reusable-endpoint-zero-control-responder)
+In Windows PowerShell, replace `> FILE` with `| Set-Content -Encoding ascii FILE`. The PS/2 example runs at 20 MHz. The JTAG, DS18B20, DHT, CAN, USB and Ethernet examples run at 60 MHz. USB and Ethernet responders use all 256 instruction slots, with 60 and 64 data bytes respectively. [Board demo catalog](docs/bench.md#generate-an-upload-file) · [Buffered USB control responder](docs/usb.md#reusable-endpoint-zero-control-responder)
 
 ## Verification status
 
 | Check | Status |
 | --- | --- |
-| RTL and assembler tests | **109/109** RTL tests passed with each instruction memory, including all six 1-Wire tests, ten CAN tests and six JTAG tests. **3/3** assembler tests passed. The separate JTAG timing sweep also passed on both variants. |
-| Framed buffered RTL freeze | Commit `9b23dc76` generated GDS and passed Tiny Tapeout precheck at 60 MHz. Setup, hold, and maximum slew passed at all three corners. [Corner results and source hashes](test/README.md#framed-buffered-rtl-freeze-at-60-mhz) |
-| Gate-level simulation | All 87 tests at `16634b5` passed on the frozen SRAM netlist. The 22 newer JTAG, CAN and 1-Wire tests have local RTL results. [GitHub gate-level job](https://github.com/anonno-02/tt-protocol-emulator/actions/runs/50525945731/job/155907425882) |
+| RTL and assembler tests | **114/114** RTL tests passed with each instruction memory, including all five DHT tests, six 1-Wire tests, ten CAN tests and six JTAG tests. **3/3** assembler tests passed. The separate JTAG timing sweep also passed on both variants. |
+| V0.5 RTL freeze | Commit `9b23dc76` generated GDS and passed Tiny Tapeout precheck at 60 MHz. Setup, hold, and maximum slew passed at all three corners. [Corner results, remaining warnings and source hashes](test/README.md#framed-buffered-rtl-freeze-at-60-mhz) |
+| Gate-level simulation | All 87 tests at `16634b5` passed on the frozen SRAM netlist. The 27 newer JTAG, CAN, 1-Wire and DHT tests have local RTL results. [GitHub gate-level job](https://github.com/anonno-02/tt-protocol-emulator/actions/runs/50525945731/job/155907425882) |
 | Datasheet and layout viewer | GitHub Actions builds the PDF and deploys the layout viewer from a full `main` build. [Workflow details](test/README.md#layout-and-gate-level-checks) |
 | Physical bench | Pending. The protocol results above come from digital simulation. |
 
@@ -66,6 +70,7 @@ In Windows PowerShell, replace `> FILE` with `| Set-Content -Encoding ascii FILE
 | [`test/`](test/) | Python assembler, program generators, pin-level tests, and RTL freeze manifests. |
 | [`examples/`](examples/) | Demo-board loader, TMP117 fan scenario, and Arduino sketch. |
 | [`docs/`](docs/) | Datasheet, instruction reference, USB, Ethernet and CAN simulation guides, and bench guide. |
+| [`tools/`](tools/) | V1.0 dual-trace area calculator, event timing model and study tests. |
 
 ## Project notes
 

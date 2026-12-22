@@ -4,7 +4,7 @@
 
 ## Architecture
 
-Vicarius runs one uploaded program at a time. The [loader](../src/loader.v) receives nibbles from the host. The [engine](../src/engine.v) executes the uploaded words, reads synchronized pins, and updates output levels and directions. The [top-level wrapper](../src/project.v) connects them to the Tiny Tapeout pads.
+Vicarius V0.5 runs one uploaded program at a time. The [loader](../src/loader.v) receives nibbles from the host. The [engine](../src/engine.v) executes the uploaded words, reads synchronized pins, and updates output levels and directions. The [top-level wrapper](../src/project.v) connects them to the Tiny Tapeout pads.
 
 ```mermaid
 flowchart LR

@@ -1,0 +1,252 @@
+# Vicarius V1.0 design study
+
+[Implementation and freeze plan](v1-plan.md) · [Project overview](../README.md) · [V0.5 timing and freeze](../test/README.md#framed-buffered-rtl-freeze-at-60-mhz) · [Area calculator](../tools/area_budget.py) · [Event model](../tools/event_model.py)
+
+**V1.0 target** — Two independent protocol engines, two programmable timing checks and two complementary recorders. Budget four 256 × 32 SRAM macros on 8×4 tiles and one 60 MHz core clock (16.667 ns nominal period). The event log explains the sequence of transactions. The waveform shows how the digital pins behaved around the selected trigger.
+
+For example, a controller reads a status byte over SPI. A millisecond later, it polls an emulated sensor. Vicarius could check the time between those transactions, deliberately leave the sensor silent on an early poll and record the events that explain the failure. An engineer could change the permitted delay and repeat the test without rewriting the protocol implementations.
+
+**Evidence boundary.** Only [Vicarius V0.5](https://github.com/anonno-02/tt-protocol-emulator/commit/9b23dc76a766402b2fec9d4a6ecaaf70ae0acacf) has physical implementation results. The Python study checks event semantics and estimates area. Waveform capture, host VCD export and the V1.0 RTL are planned. Timing closure requires a new physical build.
+
+## Why change the design?
+
+[Chameleon](https://github.com/hashinisraq/chameleon-asic/blob/main/docs/spec.md) already describes three engines, inter-engine flags, debug access and a logic analyser program. The [competition FAQ](https://blog.janestreet.com/protocol-emulator-asic-competition/#design) values concurrency and programmability. Our proposed demonstration focuses on programmable relationships between transactions. It makes no claim of being the first design to use event monitoring.
+
+| Choice | Benefit | Constraint |
+| --- | --- | --- |
+| Original three-engine proposal | Three independent bus programs | Less room for physical repair and timing checks |
+| **Two engines with dual trace** | Measure a deadline, react to it and correlate that decision with pin behavior | Two simultaneous programs and four SRAMs to place and power |
+| Three engines with timing checks | Extra concurrent endpoint | Higher routing risk and a third source requires a different event record format |
+
+Both engines retain a private 256 × 24-bit program, 64 writable bytes, timers and a buffered datapath. Together they hold 512 instructions and 128 data bytes. Neither program can borrow the other bank. Sharing a single-port instruction memory would introduce fetch contention. Keeping memories local also avoids a shared arbitration path to the pins.
+
+## Dual-trace architecture
+
+| SRAM | Contents | Write policy |
+| --- | --- | --- |
+| 0 and 1 | One 24-bit instruction and eight marker bits per word, one bank per engine | Load before launch, then fetch independently |
+| 2 | 256 event records, each `[31:16] delta · [15:8] tags B · [7:0] tags A` | Append on events and long gaps, stop when full |
+| 3 | 256 digital samples, each `[31:24] status · [23:16] output enables · [15:8] outputs · [7:0] inputs` | Circular before the trigger, bounded afterward |
+
+Each single-port bank holds 1 KiB. Total macro capacity is 4 KiB, including 2 KiB for tracing. The two working buffers remain in standard cells. The trace memories can write on the same clock without arbitration. Build switches independently remove either recorder and its SRAM. At runtime a disabled recorder issues no writes. Timing checks and engine progress must be independent of capture, overflow and host readout.
+
+```mermaid
+flowchart LR
+    A["Engine A + SRAM 0"] -->|markers| M["Two timing rules"]
+    B["Engine B + SRAM 1"] -->|markers| M
+    M -->|registered verdict| A
+    M -->|registered verdict| B
+    M -->|aligned tags| E["SRAM 2 · event log"]
+    A --> P["Static pin ownership"]
+    B --> P
+    P -->|registered observations| W["SRAM 3 · waveform ring"]
+    M -->|trigger| W
+    E --> H["Host readout after capture"]
+    W --> H
+```
+
+### Waveform capture and synchronization
+
+- **Observe digital signals.** Record synchronized `uio_in`, selected `uio_out` and `uio_oe` in physical pin order, before any virtual input substitutions. Record both two-bit verdicts in status bits 3–0, the trigger-sample flag in bit 4 and reserve bits 7–5 as zero. Use registered copies with matched pipeline delays. A released output has OE = 0 regardless of its output latch. Input synchronization, external pull-ups and pad delays can affect readback. Validate external timing independently.
+- **Use a shared timeline.** Start a core-cycle count at launch. Record the event epoch, trigger cause, trigger cycle, first retained sample cycle, sample divider, oldest address, valid counts, end cycles and loss flags in metadata outside the SRAMs. Use 32-bit cycle timestamps and stop capture with a sticky range flag before rollover (about 71.6 s). Event timestamps refer to instruction completion. A timeout can trigger even if no instruction emits a tag. Distinguish the deciding edge from the later registered verdict and trigger edge.
+- **Choose the trigger before launch.** Arm on a selected event mask, a selected rule outcome, a synchronized pin edge or a manual request. Latch the first trigger on a core edge, even between samples. Preserve all simultaneous cause bits and ignore retriggers until rearmed. Trigger logic runs at the core rate. Route it only to capture controls.
+- **Set the sampling rate.** Use a clock enable every `D` core clocks, with integer `D` from 1 to 1,024, stored as a ten-bit `D − 1`, and a fixed phase from launch. The trigger sample is the first scheduled sample at or after the trigger, at most `D − 1` clocks later. Keep the exact trigger cycle even when decimating. Short pulses can disappear between samples.
+- **Allocate the ring.** Choose `P` from 0 to 255. Retain up to `P` prior samples, one trigger sample and `255 − P` subsequent samples. The default is 128 + 1 + 127. Early triggers return a shorter valid history. Manual stop before a trigger returns the most recent valid samples and marks the capture untriggered. Allow in-flight writes to drain before readout. Reset invalidates the capture without requiring an SRAM clear.
+
+| Divider | Sample rate | Period | Coverage of 256 sample intervals |
+| ---: | ---: | ---: | ---: |
+| 1 | 60 MHz | 16.67 ns | 4.267 µs |
+| 2 | 30 MHz | 33.33 ns | 8.533 µs |
+| 6 | 10 MHz | 100 ns | 25.6 µs |
+| 60 | 1 MHz | 1 µs | 256 µs |
+| 120 | 500 kHz | 2 µs | 512 µs |
+| 600 | 100 kHz | 10 µs | 2.56 ms |
+
+Coverage is `256 × D / 60 MHz`. The first and last sample timestamps differ by 255 intervals.
+
+### Host readout and VCD export
+
+Freeze both recorders before host access, with independent full and truncated flags. The event log can continue after the waveform freezes until stopped or full. Use the existing nibble request and acknowledgement wires for versioned read commands. Return nibbles on spare `uo_out[4:1]`, leaving `uo_out[0]` for acknowledgement. No protocol pin is needed. The host should read the header first, unwrap the ring from its oldest valid address and merge both streams by source cycle. Export the event list as CSV and digital samples as VCD with a trigger marker. Convert each absolute cycle to picoseconds with rounding to avoid accumulated drift. Mark missing history explicitly. Offline rule replay is valid only over complete event intervals.
+
+## A programmable experiment
+
+1. **Mark existing instructions.** The [V0.5 SRAM interface](../src/engine.v) writes zero to bits 31–24 and executes bits 23–0. In V1.0, the assembler would attach eight independent marker bits to each word. Markers consume no additional instruction slots. A tagged word needs two more loader nibbles in the proposed format. Retain zero tags and the old six-nibble word format for existing uploads.
+2. **Observe each execution once.** Emit the tag when a valid instruction commits. For a timed output this means the edge that starts the hold. For a wait, shift or burst it means completion. A stalled fetch emits nothing. A jump to itself can commit every cycle. Ignore reset, preload, HALT and invalid instructions. Define error markers through explicit firmware paths. Qualify the SRAM tag separately from decoding the pin action.
+3. **Check two timing windows in parallel.** At each clock combine the two tag bytes as `{B[7:0], A[7:0]}`, with B in bits 15–8. Each rule has 16-bit start and stop masks and 24-bit minimum and maximum delays. Any selected bit matches. A rule can observe a single bus or span both. A 24-bit span reaches about 279.62 ms at 60 MHz.
+4. **Return the verdict.** In split mode, each engine selects one rule before launch. Two read-only local input bits 7–6 report `00` waiting or idle, `01` pass, `10` early or `11` timeout. Firmware can use existing pin-branch instructions to select a response. Outputs to those logical bits are masked. No rule can seize a pin, interrupt a burst or write another engine's memory.
+5. **Correlate both traces.** SRAM 2 stores one record per marked cycle, merging simultaneous markers. Emit an empty record after 65,535 quiet clocks. An event exactly at that limit takes the slot. Re-evaluate recorded events with new windows offline and inspect the corresponding digital samples in SRAM 3. This reconstructs decisions for the observed sequence. It cannot predict a changed controller's subsequent pin traffic.
+
+### Precise boundary behavior
+
+A stop at either endpoint passes. An earlier stop returns early. With no stop by the maximum, timeout occurs at maximum plus one, including for the largest programmable limit. The counter must detect expiry before wrapping. A same-cycle start and stop measure zero clocks. Each rule accepts one outstanding start. A second start while busy sets a sticky overlap indicator and preserves the original start. Expiry takes priority over new events on that edge. A fresh start after completion clears the previous verdict. Reset clears rules, results, trace validity and output enables.
+
+The proposed feedback budget is four clocks (66.7 ns) after the deciding edge. Register the local events, align both lanes, match masks, update the counters and mirror the result locally. A branch must sample after the mirror updates. Check alignment across both lanes and keep this latency fixed. Timing decisions use the original commit cycles. The model calculates verdicts and visibility times. Pipeline stages, pin actions, resets and the loader require RTL tests.
+
+### First experiment at 60 MHz
+
+Use the existing [SPI burst controller](../test/spi_program.py) and [DHT22 responder](../test/dht_program.py). A matched peripheral reply starts the check. A separate host requests the DHT22 reading. The time window is a user-defined test policy.
+
+| Lane | Existing word index | Proposed mask | Event |
+| --- | ---: | ---: | --- |
+| A, SPI | 19 | `0x0001` | Reply matched after a three-byte exchange at 2.5 MHz |
+| B, DHT22 | 74 | `0x0100` | Qualified request starts turnaround |
+| B, DHT22 | 78 | `0x0200` | Sensor starts the low preamble |
+
+The [model tests](../tools/test_event_model.py) build the existing images and check these anchors. Their low 24 bits and lengths remain unchanged at 23 and 161 words. These indices refer to the original images. A future assembler should resolve markers from labels after adding the response policy.
+
+- Rule 1 checks 60,000–120,000 clocks (1–2 ms) between SPI success and DHT request qualification. In the proposed active demo, B checks the verdict at the end of its roughly 30 µs turnaround and responds only on a pass. A missing SPI match must leave B silent. Limit the first experiment to one qualified request per launch to avoid using a stale verdict.
+- Rule 2 checks 1,740–1,860 clocks (29–31 µs) between request qualification and preamble. An intentionally suppressed reply should produce a timeout. Independently check the actual DHT pin edges, payload and checksum. A marker confirms instruction execution. A pin monitor checks what the external receiver saw.
+- Sweep the first deadline by one clock in the model. At 59,999 clocks the result is early. At 60,000 and 120,000 it passes. At 120,001 or with no request it times out. In RTL, vary the phase of external edges and separate synchronizer latency from the measured instruction intervals.
+
+**Dual-trace demonstration.** Trigger on the DHT qualification marker with `D = 60` and 64 pre-trigger samples. The 191 following samples cover the expected 30 µs turnaround and both 80 µs preamble phases. In a passing case, the event log should show the preamble marker and the waveform should show pin 6 pulling low then releasing. In an early case, expect no marker, OE low throughout the response window and a rule 2 timeout. The event log ties this short capture back to the earlier SPI exchange. Use a separate full-rate trigger to inspect SPI edges. One 256-sample window cannot cover both entire transactions at 60 MHz.
+
+### Pin and upload contract
+
+| Locked mode | Engine A | Engine B |
+| --- | --- | --- |
+| Compatibility | All eight physical pins, existing ISA | Held reset |
+| 6 + 2 | `uio[5:0]` | Local 0–1 on `uio[7:6]` |
+| 4 + 4 | `uio[3:0]` | Local 0–1 on `uio[7:6]` and 2–3 on `uio[5:4]` |
+
+Keep the lower four outputs direct. The two upper pairs each need at most a two-way selection for output data and enable. Keep B's mapping fixed across split modes. Mask unassigned inputs and outputs. Reject incompatible pin declarations in the assembler. The 6 + 2 layout leaves A's optional SPI match pin 4 available. Use this layout for the first experiment.
+
+A new versioned frame would carry mode, rule masks, thresholds, feedback selection, recorder enables, trigger configuration, divider, pre-trigger count and both images. Validate the frame before a simultaneous start. Freeze ownership until reset and leave pins released for partial or invalid frames. Keep V0.5 legacy and extended uploads in compatibility mode at their original clock. The existing assembler and loader still accept only V0.5 formats.
+
+## Measured baseline
+
+The [V0.5 post-route reports](https://github.com/anonno-02/tt-protocol-emulator/actions/runs/50093231071/artifacts/17137105468) contain the detailed-route DEF, post-route STA state and corner reports. The [workflow](../.github/workflows/gds.yaml) selects 60 MHz and SRAM for a main-branch build. The [preparation script](../.github/scripts/prepare-hardening.py) applies those settings to the build checkout.
+
+| Measurement | Result |
+| --- | ---: |
+| 8×4 design boundary | 1,724.16 × 710.64 µm |
+| Core inside margins | 1,718.40 × 703.08 µm |
+| Reported core area | 1,208,170 µm² |
+| 9,167 standard cells including clock and repair cells | 141,474 µm² |
+| One 256 × 32 SRAM, 416.64 × 118.78 µm | 49,488.5 µm² |
+| Combined area excluding fill | 190,962.5 µm² |
+| Core utilization excluding fill | 15.81% |
+| Row area lost to the edge SRAM and surrounding clearance | 56,519 µm² |
+
+The row loss comes from subtracting the DEF row sites from the unrounded core area. The 84,381 fill cells are excluded. The SRAM uses 24 of each word's 32 bits. Timing repair alone accounts for 1,538 cells and 20,951 µm². Multiplying the visible empty fraction by the number of engines would miss the effect of macro placement, wiring and additional buffers.
+
+### Cross-check with local synthesis
+
+An independent hierarchical Yosys 0.63 mapping of the frozen sources used the CMOS5L slow library at 1.08 V and 125 °C. The table sums Liberty area per module, excluding child instances and the SRAM black box. Both synthesis and the routed baseline count 966 sequential cells.
+
+| Module | Standard-cell area before placement |
+| --- | ---: |
+| Loader | 6,521 µm² |
+| Engine, local state and data memory | 76,223 µm² |
+| Buffered transfers | 13,487 µm² |
+| Total from unrounded values | 96,231 µm² |
+
+The routed standard-cell area is about 1.47 times the local mapped area. The two flows differ in mapping, flattening and physical repair. The model charges the full **141,474 µm²** per copy, including a complete loader. Removing two loaders would save only about 13,041 µm² before placement and would require new control logic.
+
+## Area and optimization choices
+
+Row use counts standard cells against the placement rows left after SRAM clearance. Core use includes the physical macro area. The [60% placement target](../src/config.json) is a planning reference. It does not establish that the layout routes or meets timing.
+
+| Budget item | Standard | Adverse |
+| --- | ---: | ---: |
+| One complete engine, routed V0.5 | 141,474 µm² | 141,474 µm² |
+| Shared control, timestamp and readout | 20,000 µm² | 40,000 µm² |
+| Two programmable timing checks and staging | 60,000 µm² | 80,000 µm² |
+| Event recorder control | 10,000 µm² | 20,000 µm² |
+| Waveform recorder control | 26,000 µm² | 40,000 µm² |
+| Row reservation per SRAM, including clearance | 66,000 µm² | 72,000 µm² |
+| Additional growth on standard cells | 15% | 20% |
+
+The only routed logic measurement here is V0.5. The shared control, monitor and recorder budgets are estimates. Both monitors together need 208 bits for two pairs of 16-bit masks, two pairs of 24-bit limits and two 24-bit counters, before staging and status. At 48.9888 µm² per `dfrbpq_1` those flops alone cost about 10,190 µm².
+
+**Why the waveform allowance increased.** The earlier equal-controller estimate charged 10,000 µm² per bank. A triggered ring also needs sample staging, trigger control, pointers, divider and metadata. As a sizing proxy, allow 192 enabled bits (one `dfrbpq_1` and one `mux2_1` per bit) plus 512 `and2_1` gate equivalents. The local slow library gives `192 × (48.9888 + 18.144) + 512 × 9.072 = 17,534 µm²` rounded. Applying the V0.5 routing factor of 1.47 gives about 25,776 µm², rounded up to 26,000 µm². The adverse case allows 40,000 µm². Replace these proxies with module-level synthesis before committing the floorplan.
+
+| Engines | Recorders | SRAMs | Core use | Row use | Stressed rows | Adverse rows |
+| ---: | --- | ---: | ---: | ---: | ---: | ---: |
+| 2 | None | 2 | 38.2% | 33.7% | 38.8% | 45.4% |
+| 2 | Events | 3 | 43.2% | 36.9% | 42.5% | 51.2% |
+| 2 | Waveform | 3 | 44.5% | 38.5% | 44.3% | 53.6% |
+| **2** | **Dual** | **4** | **49.4%** | **42.3%** | **48.6%** | **60.4%** |
+| 3 | None | 3 | 54.0% | 49.9% | 57.4% | 65.8% |
+| 3 | Dual | 5 | 65.2% | 61.5% | 70.8% | 85.5% |
+
+All rows include timing checks. Three-engine rows are area comparisons only. A third tag byte would require a new event encoding. Stressed and adverse percentages include their respective growth factors.
+
+**Standard case.** Four SRAMs occupy 197,954 µm². Standard cells total 398,948 µm² before growth and about 458,790 µm² afterward. Four clearance reservations leave 944,170 µm² of placement rows. At the 60% target this allows 566,502 µm² of cells, leaving **107,712 µm²** after growth.
+
+**Adverse case.** Available rows fall to 920,170 µm². The estimated 555,538 µm² of cells exceed the 552,102 µm² target by **3,436 µm²**. Holding the other adverse assumptions fixed, the waveform controller could use at most 37,137 µm² before growth. Measure all controller costs together. First share readout logic and remove redundant staging where timing permits. Keep both trace banks independent during capture. Reducing sample rate alone saves no macro area. If routing or timing still fails, keep the event recorder and remove waveform capture for the fallback build.
+
+## Physical feasibility at 60 MHz
+
+**Pin distance is the main timing risk.** All 43 non-power interface pins in the V0.5 DEF lie along the top edge between x = 29.76 and 191.04 µm. The rightmost standard cell ends at x = 495.84 µm. Additional engines spread much farther from the pins.
+
+| V0.5 post-route corner | Setup slack | Hold slack | Maximum slew violations |
+| --- | ---: | ---: | ---: |
+| Fast | +8.1274 ns | +0.1121 ns | 0 |
+| Typical | +5.3022 ns | +0.2956 ns | 0 |
+| Slow | +0.4200 ns | +0.6239 ns | 0 |
+
+The slow path starts at `engine.imem/A_DOUT[8]` and ends at `uio_out[2]`. Data arrives at 12.6633 ns against 13.0833 ns required. The path to `uio_oe[3]` is the worst reported typical setup path. Keeping pins 0–3 directly connected avoids inserting an owner selector on either path. Placement changes can still consume their margin.
+
+### Output selector sensitivity
+
+A slow-library calculation screens a possible selector on the measured rising data path. For each assumed load between driver and selector, re-evaluate the `a21o_1` B1 rise delay and transition, then use that transition on the selector's A0 input. Keep the observed 97.879 fF external net load on the final cell. Subtract the unmodified driver delay at that load. The numbers use bilinear interpolation of the unconditional Liberty arcs with 0.182804 ns driver input slew.
+
+| Intermediate load | Added delay, `mux2_2` | Added delay, `mux4_1` |
+| ---: | ---: | ---: |
+| 10 fF | 0.022 ns | 0.317 ns |
+| 25 fF | 0.133 ns | 0.426 ns |
+| 50 fF | 0.302 ns | 0.597 ns |
+| 75 fF | 0.454 ns | 0.756 ns |
+
+At 25 fF the illustrative four-way selector alone consumes roughly the entire V0.5 margin. This is a sensitivity calculation for one rising arc. The library-only baseline gives 0.583 ns for the driver versus 0.555 ns in extracted STA. Wire delay, other arcs, placement, resizing and clocks require a routed design. Even the two-way selector needs checking on the upper pins. Avoid adding a pipeline cycle without revalidating edge sampling, turnaround and open-drain release.
+
+### Floorplan to investigate
+
+Keep both engines near the fixed pin cluster. Place the two trace SRAMs in the right region, stacked vertically with the same horizontal origin and their signal edges facing a central logic channel. Two 440 × 150 µm reservations fit geometrically in 528 × 703.08 µm. Verify rail alignment, stripe clearance and pin escape before accepting a placement. Reserve registered paths for the waveform bus, aligned tags and trigger. Keep feedback timing independent of trace writes.
+
+| Region | Width × height | Macros | Stressed rows | Adverse rows |
+| --- | --- | ---: | ---: | ---: |
+| Left, engine A | 595.20 × 703.08 µm | 1 | 51.1% | 57.7% |
+| Middle, engine B | 595.20 × 703.08 µm | 1 | 51.1% | 57.7% |
+| Right, monitor and both recorders | 528.00 × 703.08 µm | 2 | 41.3% | 68.7% |
+
+Each engine region is charged half the shared allowance and 5,000 µm² for event staging. The right region carries the remaining monitoring logic and both controller allowances. This gives 86,000 µm² on the right before standard growth and 130,000 µm² before adverse growth. The widths sum to the measured core width.
+
+The adverse case concentrates too much logic beside the trace banks. Move comparison and feedback registers closer to the engines and rebalance widths after placement. Redistribution alone cannot recover the global shortfall. Keep tag logic off the next-PC path. Check added fanout on actual outputs and enables, including the slow path to pin 2. Align any extra trace pipeline stages in both streams without changing protocol timing.
+
+The [SRAM power flow](../.github/scripts/prepare-hardening.py) extends full-height Metal4 stripes. Validate every macro's array and periphery rails, signal clearances, power connectivity, IR drop and LVS. The five V0.5 input buffer locations are specific to that macro position. Derive legal sites for `A_DIN[20:23]` and `A_WEN` on each new instance and inspect all SRAM pins. The V0.5 slow report also flags 74 clock-buffer fanout violations and 70.108 fF on `A_DOUT[10]` against 64 fF allowed. Address these explicitly before qualifying V1.0.
+
+## Decision gates for a future implementation
+
+1. **Protect V0.5.** Use a separate revision. Measure the cost of enabling the upper SRAM byte, write buffers and registered tag capture on one engine first. Require unchanged legacy and extended pin traces. Test stalls, holds, self-jumps, invalid instructions and reset.
+2. **Prove the two-engine case.** Check upload isolation, all pin partitions, simultaneous launch, independent stalls, conflicting pin declarations, open-drain release and reset during transfers. Verify the two rules against an independent pin model and the timing model. Confirm feedback latency at one-clock boundaries. Measure routing, setup and hold at 16.667 ns before enabling recording.
+3. **Verify each recorder alone.** For events, test simultaneous tags, long gaps, full memory and overflow. For waveforms, cover dividers 1, 6, 60, 600 and 1,024, all trigger sources, phase offsets, early triggers, retriggers, ring wrap, `P` = 0, 128 and 255, manual stop and reset. Compare unwrapped samples against an independent cocotb monitor. Measure each controller and its routing separately.
+4. **Combine the recorders.** Force simultaneous writes and staggered freezes. Check that one full bank cannot block the other. Execute the SPI/DHT22 deadline sweep, decode the host readout and compare timestamps and VCD levels against simulation. With feedback disabled, require identical protocol pin behavior across all four capture configurations. Check readback isolation, reset while armed, stale metadata and counter rollover.
+5. **Qualify the four-SRAM layout.** Run global routing and STA at 60 MHz before a full build. Review local congestion, both recorder write paths, output taps, trigger alignment, all four power connections and per-macro input buffers. If the dual build misses timing, optimize and remeasure or select the separately verified event-only build at 60 MHz.
+6. **Require physical evidence.** Complete both RTL memory regressions, gate-level simulation and detailed routing for the selected design. Inspect all three corners for setup, hold, slew, capacitance and fanout. Check antenna, DRC, LVS, power connectivity, IR drop and Tiny Tapeout precheck. Record the exact tool versions and verify every supply net given the [SRAM stripe issue](https://github.com/TinyTapeout/ttihp-cmos5l-sram-example/issues/1). V0.5 remains the release fallback until those checks pass.
+
+## Reproduce the study
+
+Run from the repository root using Python 3.11 or later. The tests check the area estimates and the event model separately from the V0.5 cocotb regression. The event example uses synthetic timestamps. It does not simulate the waveform ring or host interface.
+
+```sh
+python tools/event_model.py
+python -m unittest discover -s tools -v
+python tools/area_budget.py
+python tools/area_budget.py --adverse
+python tools/area_budget.py --adverse --waveform 37137
+```
+
+The third calculator invocation checks the break-even waveform allowance. Use `--events` and `--waveform` to enter independent controller costs in µm². Use `--peripheral 10000` to reproduce the old equal-controller assumption. To verify the V0.5 inputs, pass `--baseline path/to/reports.zip` or an extracted `state_out.json` from the OpenROAD STAPostPNR step.
+
+For the independent mapping check, use the following Yosys commands with `slow.lib` pointing to the SG13CMOS5L standard-cell slow library. Keep module hierarchy and sum cell areas once. The SRAM has a separate physical area.
+
+```text
+read_verilog -D VICARIUS_INSTRUCTION_SRAM src/project.v src/loader.v src/engine.v src/imem_sram.vh src/burst.v
+synth -top tt_um_top_ggly_frvr -noabc
+check -assert
+dfflibmap -liberty slow.lib
+abc -liberty slow.lib
+clean
+stat -liberty slow.lib
+```

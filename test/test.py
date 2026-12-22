@@ -18,6 +18,7 @@ from can_program import (
     can_receive, can_receive_active, can_receive_checked, can_transmit, can_transmit_active, can_transmit_encoded,
     decode_capture, standard_frame_bits, stuff_bits as can_stuff_bits,
 )
+from dht_program import DATA as DHT_DATA, dht_response, dht_sensor
 from ethernet_program import (
     CRC_FEEDBACK_MASK as ETHERNET_CRC_FEEDBACK, CRC_OK as ETHERNET_CRC_OK,
     CRC_ONE as ETHERNET_CRC_ONE,
@@ -4043,6 +4044,208 @@ async def test_hardware_burst_rejects_invalid_request(dut):
             await FallingEdge(dut.clk)
             assert int(dut.uio_oe.value) in (0, 1 << 5)
         assert int(dut.uio_out.value) == 1 << 5, "Burst did not report the fault"
+
+
+class DhtHost:
+    """Drive the host start pulse and decode the resolved single-wire response."""
+
+    def __init__(self, dut):
+        self.dut = dut
+        self.loader = LoaderHost(dut, clock_ps=16_666)
+        self.master_low = False
+        self.device_low = False
+        self.edges = []
+
+    def resolve(self):
+        mask = 1 << DHT_DATA
+        enables = int(self.dut.uio_oe.value)
+        outputs = int(self.dut.uio_out.value)
+        assert enables & ~mask == 0, "DHT enabled an unrelated pin"
+        assert not (enables & outputs & mask), "DHT drove the bus high"
+        low = bool(enables & mask)
+        assert not (low and self.master_low), "DHT started driving before host release"
+        if low != self.device_low:
+            self.edges.append((int(get_sim_time(unit="ps")), low))
+            self.device_low = low
+        self.dut.uio_in.value = 0 if self.master_low or low else mask
+
+    async def watch(self, signal):
+        while True:
+            await signal.value_change
+            await Timer(1, unit="ps")
+            self.resolve()
+
+    def master(self, low):
+        self.master_low = low
+        self.resolve()
+
+    async def upload(self, image):
+        words, data = image
+        assert len(words) <= 256 and len(data) <= 64
+        await self.loader.reset()
+        self.master(False)
+        await self.loader.start(words, data=data, extended=True)
+        await Timer(20, unit="us")
+        assert int(self.dut.uio_oe.value) == 0
+
+    async def start(self, low_us, phase_ps=4_167):
+        await FallingEdge(self.dut.clk)
+        await Timer(phase_ps, unit="ps")
+        self.master(True)
+        self.started_ps = int(get_sim_time(unit="ps"))
+        await Timer(low_us, unit="us")
+        self.master(False)
+        return int(get_sim_time(unit="ps"))
+
+    async def reject(self, low_us):
+        before = len(self.edges)
+        await self.start(low_us)
+        await Timer(200, unit="us")
+        assert len(self.edges) == before, "DHT responded to a short start pulse"
+
+    async def interrupt_turnaround(self, low_us):
+        before = len(self.edges)
+        await self.start(low_us)
+        await Timer(8, unit="us")
+        self.master(True)
+        await Timer(60, unit="us")
+        self.master(False)
+        await Timer(200, unit="us")
+        assert len(self.edges) == before, "DHT responded after the host reasserted low during turnaround"
+
+    async def read(self, low_us, *, phase_ps=4_167, capture=None):
+        before = len(self.edges)
+        released = await self.start(low_us, phase_ps)
+        await Timer(5_500, unit="us")
+        edges = self.edges[before:]
+        assert len(edges) == 84, f"Expected response, 40 data pulses and trailing low; got {len(edges)} edges"
+        assert [level for _, level in edges] == [True, False] * 42
+        times = [time for time, _ in edges]
+        delay = (times[0] - released) / 1_000_000
+        response_low = (times[1] - times[0]) / 1_000_000
+        response_high = (times[2] - times[1]) / 1_000_000
+        assert abs(delay - 30) < 0.5, delay
+        assert abs(response_low - 80) < 0.1, response_low
+        assert abs(response_high - 80) < 0.5, response_high
+
+        bits = []
+        lows, highs = [], []
+        for bit in range(40):
+            index = 2 + 2 * bit
+            low = (times[index + 1] - times[index]) / 1_000_000
+            high = (times[index + 2] - times[index + 1]) / 1_000_000
+            assert abs(low - 50) < 0.1, f"Data bit {bit} low {low:.3f} us"
+            value = int(high > 50)
+            assert abs(high - (70 if value else 26)) < 0.5, f"Data bit {bit} high {high:.3f} us"
+            bits.append(value)
+            lows.append(low)
+            highs.append(high)
+        assert abs((times[-1] - times[-2]) / 1_000_000 - 50) < 0.1
+        assert not self.device_low and int(self.dut.uio_oe.value) == 0
+        frame = bytes(int("".join(str(bit) for bit in bits[index:index + 8]), 2)
+                      for index in range(0, 40, 8))
+        assert frame[4] == sum(frame[:4]) & 255, f"Invalid DHT checksum: {frame.hex()}"
+        self.dut._log.info(
+            "DHT %d us host pulse: %s, response %.3f/%.3f us, delay %.3f us, "
+            "data lows %.3f..%.3f us, highs %.3f..%.3f us",
+            low_us, frame.hex(" "), response_low, response_high, delay,
+            min(lows), max(lows), min(highs), max(highs),
+        )
+        if capture is not None:
+            # Save the sparse measured pin transitions for plotting; the FST
+            # waveform also contains the core clock and actual RTL signals.
+            rows = [(self.started_ps - 1, 0, 0, 1), (self.started_ps, 1, 0, 0),
+                    (released, 0, 0, 1)]
+            rows.extend((time, 0, int(level), int(not level)) for time, level in edges)
+            capture.parent.mkdir(parents=True, exist_ok=True)
+            capture.write_text("time_ps,host_low,sensor_low,bus\n" + "\n".join(
+                ",".join(str(value) for value in row) for row in rows
+            ) + "\n", encoding="ascii")
+        return frame
+
+
+@cocotb.test()
+async def test_dht11_60mhz(dut):
+    host = DhtHost(dut)
+    monitors = [cocotb.start_soon(host.watch(pin)) for pin in (dut.uio_oe, dut.uio_out)]
+    try:
+        await host.upload(dht_sensor(model="dht11", humidity_tenths=552, temperature_tenths=247))
+        await host.reject(1_000)
+        assert await host.read(18_000) == bytes.fromhex("3702180758")
+    finally:
+        for monitor in monitors:
+            monitor.cancel()
+
+
+@cocotb.test()
+async def test_dht22_60mhz(dut):
+    host = DhtHost(dut)
+    monitors = [cocotb.start_soon(host.watch(pin)) for pin in (dut.uio_oe, dut.uio_out)]
+    try:
+        await host.upload(dht_sensor(model="dht22", humidity_tenths=658, temperature_tenths=-123))
+        await host.reject(200)
+        assert await host.read(800, phase_ps=12_499) == bytes.fromhex("0292807b8f")
+        # Exercise every nibble addition and repeated checksum overflow using
+        # arbitrary payload bytes, independent of realistic sensor ranges.
+        await host.upload(dht_response(b"\xff" * 4, model="dht22"))
+        assert await host.read(1_000) == bytes.fromhex("fffffffffc")
+    finally:
+        for monitor in monitors:
+            monitor.cancel()
+
+
+@cocotb.test()
+async def test_dht11_repeated_boundary_60mhz(dut):
+    host = DhtHost(dut)
+    monitors = [cocotb.start_soon(host.watch(pin)) for pin in (dut.uio_oe, dut.uio_out)]
+    try:
+        # Encoding boundaries supplied by the generator, independent of a
+        # particular physical DHT11 sensor's calibrated humidity range.
+        await host.upload(dht_sensor(model="dht11", humidity_tenths=1000, temperature_tenths=500))
+        await host.reject(17_990)
+        expected = bytes.fromhex("6400320096")
+        assert await host.read(18_000, phase_ps=1, capture=Path("output/dht11_waveform.csv")) == expected
+        await host.reject(500)
+        assert await host.read(20_000, phase_ps=12_499) == expected
+    finally:
+        for monitor in monitors:
+            monitor.cancel()
+
+
+@cocotb.test()
+async def test_dht22_repeated_timing_60mhz(dut):
+    host = DhtHost(dut)
+    monitors = [cocotb.start_soon(host.watch(pin)) for pin in (dut.uio_oe, dut.uio_out)]
+    try:
+        await host.upload(dht_sensor(model="dht22", humidity_tenths=0, temperature_tenths=-400))
+        await host.reject(790)
+        await host.reject(400)
+        await host.reject(400)
+        await host.interrupt_turnaround(1_000)
+        expected = bytes.fromhex("0000819011")
+        for width, phase in ((800, 1), (900, 4_167), (1_200, 8_333), (2_000, 12_499)):
+            capture = Path("output/dht22_waveform.csv") if width == 800 else None
+            assert await host.read(width, phase_ps=phase, capture=capture) == expected
+    finally:
+        for monitor in monitors:
+            monitor.cancel()
+
+
+@cocotb.test()
+async def test_dht_payload_boundaries_60mhz(dut):
+    host = DhtHost(dut)
+    monitors = [cocotb.start_soon(host.watch(pin)) for pin in (dut.uio_oe, dut.uio_out)]
+    try:
+        await host.upload(dht_sensor(model="dht22", humidity_tenths=1000, temperature_tenths=800))
+        assert await host.read(1_000) == bytes.fromhex("03e803200e")
+        rng = Random(0xD4722)
+        vectors = [bytes(4), bytes.fromhex("01fe807f"), bytes(rng.randrange(256) for _ in range(4))]
+        for payload in vectors:
+            await host.upload(dht_response(payload, model="dht22"))
+            assert await host.read(1_000) == payload + bytes([sum(payload) & 255])
+    finally:
+        for monitor in monitors:
+            monitor.cancel()
 
 
 class OneWireHost:

@@ -4,7 +4,7 @@
 
 Vicarius implements standard 11-bit identifier data frames with DLC 0–8 at **500 kbit/s and 1 Mbit/s** using the frozen 60 MHz RTL. Each bit occupies 120 or 60 core clocks respectively. Six firmware images cover raw transmission and capture, on-chip encoding and checking, and active bus participation.
 
-All ten CAN tests passed on both memory implementations within the latest **109-test RTL regression**, with zero failures and zero skips. The active receiver's separate 1 Mbit/s SRAM waveform also passed. [CAN verification results](../test/README.md#classic-can-verification)
+All ten CAN tests passed on both memory implementations within the latest **114-test RTL regression**, with zero failures and zero skips. The active receiver's separate 1 Mbit/s SRAM waveform also passed. [CAN verification results](../test/README.md#classic-can-verification)
 
 ## Program catalog
 

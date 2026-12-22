@@ -6,22 +6,25 @@
 
 | Check | Result |
 | --- | --- |
-| Flip-flop RTL regression | 109/109 passed |
-| SRAM RTL regression | 109/109 passed |
+| Flip-flop RTL regression | 114/114 passed |
+| SRAM RTL regression | 114/114 passed |
 | Assembler | 3/3 passed |
 | Frozen SRAM layout at 60 MHz | GDS and precheck passed; see [corner results](#framed-buffered-rtl-freeze-at-60-mhz) |
 | [GitHub gate-level regression at `16634b5`](https://github.com/anonno-02/tt-protocol-emulator/actions/runs/50525945731/job/155907425882) | 87/87 passed |
 | Standalone JTAG clock sweep | Passed with each instruction memory |
 | Targeted Classic CAN transmission, reception, on-chip framing and active transactions | 10/10 passed with each instruction memory |
 | 1-Wire DS18B20 discovery and function commands | 6/6 passed with each instruction memory |
+| DHT11/DHT22 response, repeated transactions and boundaries | 5/5 passed with each instruction memory |
 | Physical bench | Pending |
 
-The full local RTL regression includes the six JTAG, ten CAN and six 1-Wire tests added after the 87-test gate-level run. All 109 expected test cases passed on each memory implementation, with zero failures and zero skips. To run a protocol subset, set `COCOTB_TEST_FILTER` to `test_can_`, `test_jtag_` or `test_onewire_` before starting the runner. Clear the filter for a full regression.
+The latest full local RTL regression includes the six JTAG, ten CAN, six 1-Wire and five DHT tests added after the 87-test gate-level run. All 114 expected test cases passed on each memory implementation, with zero failures and zero skipped, missing or duplicate test cases. To reduce elapsed time, the local run distributed the independent tests across five groups per memory variant, with up to eight simulator processes running concurrently. The complete test lists and individual cocotb XML results were checked for exact coverage. The standard Python runner remains the entry point for an unfiltered full suite. To run a protocol subset, set `COCOTB_TEST_FILTER` to `test_can_`, `test_jtag_`, `test_onewire_` or `test_dht` before starting the runner. Clear the filter for a full regression.
 
-| Local RTL regression | Passed | Failed | Skipped | Simulator runtime |
+| Local RTL regression | Passed | Failed | Skipped | Summed test runtime |
 | --- | ---: | ---: | ---: | ---: |
-| Flip-flop memory | 109 | 0 | 0 | 88m 20s |
-| SRAM memory | 109 | 0 | 0 | 94m 20s |
+| Flip-flop memory | 114 | 0 | 0 | 53m 15s |
+| SRAM memory | 114 | 0 | 0 | 54m 57s |
+
+Both regressions finished in 18m 28s of elapsed wall time with the parallel grouping. Waveform capture was enabled for the five DHT cases on each memory variant.
 
 ## Run the suite
 
@@ -73,6 +76,7 @@ The cocotb tests exercise the top level through the same loader and programmable
 | UART | Fixed-byte transmit, receive and echo, input bit-period offsets, false starts, framing errors, and recovery. |
 | I²C TMP117 | Address matching, repeated START, device ID, soft reset, `Data_Ready`, and the fan cycle at 100 and 400 kHz. The test uses shortened conversion and scenario delays. |
 | [1-Wire DS18B20](../docs/bench.md#1-wire-ds18b20) | Reset and presence timing, ROM selection and discovery, programmable conversion timing, scratchpad memory, configuration copy/recall and CRC-8 readback. |
+| [DHT11/DHT22](../docs/bench.md#dht11-and-dht22) | Model-specific host start qualification, open-drain response timing, all 40 bits, on-chip checksum, repeated reads, turnaround recovery, and signed/unsigned measurement boundaries. |
 | SPI | All four modes, SCK timing, continuous chip select, ten-byte packets, early and late mismatches, and stored replies. |
 | Hardware burst | At a 60 MHz simulated core clock, exchanges three bytes at 2.5 MHz in SPI modes 0–3 and in both bit orders, including an RX mismatch at the buffer boundary. Sends a raw 1.5 Mbit/s timed serial stream, stops on reset, and rejects overflow, pin conflicts, and undersized periods. |
 | External-clock burst | At a 60 MHz simulated core clock, exchanges two bytes under an external clock in all four modes and both bit orders. Checks that the clock pin stays released, that a clock pause leaves the burst active, that RX reaches buffer byte 63, and that reset aborts the transfer. |
@@ -125,6 +129,32 @@ The conversion fixtures use an accelerated 8 ms 12-bit conversion interval, scal
 
 All six 1-Wire tests passed as part of both 109-test regressions. Each memory variant produced 47 presence pulses, with delays of 30.0489–30.0653 µs and a pulse width of 119.9952 µs. The tests also checked read-zero pulse widths against 45 µs and validated the scratchpad and ROM CRCs independently. The combined Search ROM → Match ROM → Read Scratchpad sequence passed without an intervening upload. The separate focused reset and search tests passed on both memory variants before the full runs.
 
+### DHT11 and DHT22 verification
+
+The 161-word, 52-byte DHT responder uses one open-drain pin at a 60 MHz core clock. It computes the modulo-256 checksum from the four data bytes using indexed lookup tables. Cocotb resolves the bus, rejects any drive-high output or use of an unrelated pin, and independently decodes all 40 transmitted bits from their pulse widths.
+
+| Test | Host start | Expected wire bytes |
+| --- | ---: | --- |
+| `test_dht11_60mhz` | 18 ms | `37 02 18 07 58` |
+| `test_dht22_60mhz` (negative temperature) | 800 µs | `02 92 80 7B 8F` |
+| `test_dht22_60mhz` (checksum overflow fixture) | 1 ms | `FF FF FF FF FC` |
+| `test_dht11_repeated_boundary_60mhz` | 18 and 20 ms | `64 00 32 00 96` on repeated reads |
+| `test_dht22_repeated_timing_60mhz` | 800, 900, 1,200 and 2,000 µs | `00 00 81 90 11` on repeated reads |
+| `test_dht_payload_boundaries_60mhz` | 1 ms | `03 E8 03 20 0E`, `00 00 00 00 00`, `01 FE 80 7F FE`, and deterministic random data with independent checksum |
+
+All five tests passed on each memory variant, decoding 13 valid frames per variant. DHT11 rejected 1 ms and 17.99 ms starts, and DHT22 rejected 200 µs, 790 µs and consecutive 400 µs starts. A second host low during the response delay aborted that transaction; the next valid start received a full reply. Repeat tests varied the host edge phase from 1 ps to 12,499 ps relative to a falling core-clock edge. The measured response delay was 29.950–29.965 µs, the preamble low/high widths were 79.997/80.080 µs, and every data low pulse lasted 49.998 µs. Data highs were within 0.14 µs of their nominal 26 or 70 µs values. Each response ended with a checked 50 µs trailing low and bus release. [DHT bench guide](../docs/bench.md#dht11-and-dht22)
+
+For a waveform, use the capture-enabled DHT repeat/threshold tests. With the Python runner in PowerShell, run the following from the repository root with the matching IHP SRAM simulation models available locally.
+
+```powershell
+$env:COCOTB_TEST_FILTER = 'test_dht(11_repeated_boundary|22_repeated_timing)_60mhz$'
+$env:WAVES = '1'
+python test/run_rtl.py --sram-model-dir PATH
+Remove-Item Env:COCOTB_TEST_FILTER, Env:WAVES
+```
+
+The resulting `test/sim_build/rtl-sram/tb.fst` includes `clk`, `uio_in[0]` (resolved DATA), `uio_out[0]`, and `uio_oe[0]` (sensor pull-low). The tests also write `output/dht11_waveform.csv` and `output/dht22_waveform.csv` in the simulator build directory, recording host and sensor pull-low transitions with the resolved bus level. These captures and the rendered waveforms show the measured 18 ms and 800 µs start pulses, preamble and data pulses. The local final regression retained an FST trace for both instruction-memory variants.
+
 ### Classic CAN verification
 
 The ten CAN tests run through the normal loader at a 60 MHz core clock. Five tests exercise each of the two line rates, with independent frame decoding, CRC polynomial division and bus-level timing checks. See the [CAN guide](../docs/can.md) for the six upload modes, pin assignments and limitations.
@@ -137,7 +167,7 @@ The ten CAN tests run through the normal loader at a 60 MHz core clock. Five tes
 | `test_can_active_tx_500kbps`, `test_can_active_tx_1mbps` | [Active transactions](#classic-can-active-transactions), ACK, arbitration and transmit errors |
 | `test_can_live_rx_500kbps`, `test_can_live_rx_1mbps` | [Active transactions](#classic-can-active-transactions), live CRC, ACK timing and receive errors |
 
-The same test module exercises SRAM and flip-flop memory. All ten CAN tests passed within each latest 109-test regression. To run only the CAN suite in PowerShell, use the existing RTL runner with the CAN test filter.
+The same test module exercises SRAM and flip-flop memory. All ten CAN tests passed within each latest 114-test regression. To run only the CAN suite in PowerShell, use the existing RTL runner with the CAN test filter.
 
 ```powershell
 $env:COCOTB_TEST_FILTER = 'test_can_'
@@ -421,6 +451,8 @@ The SRAM build of `04dff773` generated the IHP CMOS5L GDS with LibreLane `3.1.0.
 The typical violations are on `A_DIN[20:21]`. The slow violations cover all four listed data inputs and `A_WEN`, which reached 0.6468 ns. Each corner also reports 74 maximum-fanout violations on clock buffers and one maximum-capacitance violation on `A_DOUT[10]`.
 
 ### Framed buffered RTL freeze at 60 MHz
+
+**Vicarius V0.5** names this hardware snapshot. The current firmware and regression include later additions. The [V1.0 dual-trace study](../docs/v1-area-budget.md#reproduce-the-study) uses V0.5 measurements for planning. Its Python tests cover area arithmetic and event semantics separately from the RTL regression. Waveform capture, VCD export and 60 MHz operation with four SRAMs await implementation and verification.
 
 The framed buffered RTL is frozen at commit `9b23dc76`. The [SHA-256 manifest](rtl-framed-buffered-freeze.sha256) records the exact HDL blobs built on GitHub. The SRAM hardening flow inserts five `sg13cmos5l_buf_8` cells near the target macro pins after global routing. The final DEF confirms one dedicated buffer drives each pin. Setup and hold total negative slack were zero, all three corners had zero maximum-slew violations, and Tiny Tapeout precheck passed with CMOS5L KLayout DRC. [Source snapshot](https://github.com/anonno-02/tt-protocol-emulator/commit/9b23dc76a766402b2fec9d4a6ecaaf70ae0acacf) · [GDS run](https://github.com/anonno-02/tt-protocol-emulator/actions/runs/50093231071) · [Post-route reports](https://github.com/anonno-02/tt-protocol-emulator/actions/runs/50093231071/artifacts/17137105468) · [Precheck](https://github.com/anonno-02/tt-protocol-emulator/actions/runs/50093231071/job/154454742660)
 
