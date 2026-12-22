@@ -36,7 +36,8 @@ class Assembler:
         self._fixups.append((len(self._words), encode, name, operands))
         self._words.append(None)
 
-    def assemble(self):
+    def assemble(self, *, markers=None):
+        """Optionally attach marker masks to instruction labels for version 2."""
         words = self._words.copy()
         if not 1 <= len(words) <= MAX_PROGRAM_WORDS:
             raise ValueError(
@@ -55,4 +56,11 @@ class Assembler:
         for slot, word in enumerate(words):
             if type(word) is not int or not 0 <= word <= 0xFFFFFF:
                 raise ValueError(f"Instruction {slot} must be a 24-bit word")
+        if markers is not None:
+            for name, mask in markers.items():
+                if name not in self._labels or self._labels[name] >= len(words):
+                    raise ValueError(f"Unknown instruction label {name!r}")
+                if type(mask) is not int or not 0 <= mask <= 255:
+                    raise ValueError("Marker mask must be an eight-bit integer")
+                words[self._labels[name]] |= mask << 24
         return words

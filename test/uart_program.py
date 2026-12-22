@@ -226,7 +226,7 @@ def uart_echo():
     return program.assemble()
 
 
-def upload_nibbles(program, *, data=(), extended=False):
+def upload_nibbles(program, *, data=(), extended=False, marked=False):
     if not 1 <= len(program) <= MAX_PROGRAM_WORDS:
         raise ValueError(f"Program uses {len(program)} instruction slots (requires 1–{MAX_PROGRAM_WORDS})")
     data = tuple(data)
@@ -234,15 +234,16 @@ def upload_nibbles(program, *, data=(), extended=False):
         not isinstance(byte, int) or not 0 <= byte <= 0xFF for byte in data
     ):
         raise ValueError("Data must contain up to 64 byte values")
-    extended = extended or len(program) > LEGACY_PROGRAM_WORDS or len(data) > DATA_BUFFER_BYTES
+    extended = extended or marked or len(program) > LEGACY_PROGRAM_WORDS or len(data) > DATA_BUFFER_BYTES
     length = len(program) - int(extended)
     nibbles = [length & 0xF, length >> 4]
     if extended:
-        nibbles = [0, 0, 1, *nibbles, len(data) & 0xF, len(data) >> 4]
+        nibbles = [0, 0, 2 if marked else 1, *nibbles, len(data) & 0xF, len(data) >> 4]
+    width = 32 if marked else 24
     for word in program:
-        if not 0 <= word <= 0xFFFFFF:
-            raise ValueError("Instructions must fit in 24 bits")
-        nibbles.extend((word >> shift) & 0xF for shift in range(0, 24, 4))
+        if type(word) is not int or not 0 <= word < (1 << width):
+            raise ValueError(f"Instructions must fit in {width} bits")
+        nibbles.extend((word >> shift) & 0xF for shift in range(0, width, 4))
     if data:
         if not extended:
             nibbles.extend((0xB, len(data) & 0xF, len(data) >> 4))
@@ -251,9 +252,9 @@ def upload_nibbles(program, *, data=(), extended=False):
     return nibbles + [0xA]
 
 
-def print_upload(program, *, data=(), extended=False):
+def print_upload(program, *, data=(), extended=False, marked=False):
     """Write a loader frame on stdout and its instruction usage on stderr."""
-    frame = upload_nibbles(program, data=data, extended=extended)
+    frame = upload_nibbles(program, data=data, extended=extended, marked=marked)
     used = len(program)
     capacity = MAX_PROGRAM_WORDS if frame[:2] == [0, 0] else LEGACY_PROGRAM_WORDS
     free = capacity - used

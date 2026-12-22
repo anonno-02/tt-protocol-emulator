@@ -6,7 +6,7 @@ module vicarius_loader (
     output reg         ack,
     output wire        write_en,
     output reg  [7:0]  write_addr,
-    output wire [23:0] write_data,
+    output wire [31:0] write_data,
     output wire        preload_en,
     output reg  [5:0]  preload_addr,
     output wire [7:0]  preload_data,
@@ -29,15 +29,18 @@ module vicarius_loader (
     reg [3:0] sampled_data;
     reg [3:0] length_low;
     reg [2:0] nibble_index;
-    reg [19:0] word_shift;
+    reg [27:0] word_shift;
+    reg marked_words;
     reg [6:0] data_length;
 
     // The host holds the nibble until acknowledgment. The request synchronizer
     // gives the registered data a full cycle to settle before it is consumed.
     wire received = req_sync != ack;
     wire [7:0] requested_length = {sampled_data, length_low};
-    assign write_data = {sampled_data, word_shift};
-    assign write_en = rst_n && received && state == LOAD_WORDS && nibble_index == 3'd5;
+    wire last_word_nibble = nibble_index == (marked_words ? 3'd7 : 3'd5);
+    assign write_data = marked_words ? {sampled_data, word_shift} :
+                        {8'd0, sampled_data, word_shift[27:8]};
+    assign write_en = rst_n && received && state == LOAD_WORDS && last_word_nibble;
     assign preload_data = requested_length;
     assign preload_en = rst_n && received && state == LOAD_DATA && nibble_index[0];
 
@@ -51,7 +54,8 @@ module vicarius_loader (
             state          <= LENGTH_LOW;
             length_low     <= 4'd0;
             nibble_index   <= 3'd0;
-            word_shift     <= 20'd0;
+            word_shift     <= 28'd0;
+            marked_words   <= 1'b0;
             write_addr     <= 8'd0;
             preload_addr   <= 6'd0;
             data_length    <= 7'd0;
@@ -84,22 +88,23 @@ module vicarius_loader (
                         end
                     end
                     VERSION: begin
-                        if (sampled_data == 4'd1) begin
+                        if (sampled_data == 4'd1 || sampled_data == 4'd2) begin
                             extended <= 1'b1;
+                            marked_words <= sampled_data == 4'd2;
                             state <= LENGTH_LOW;
                         end else begin
                             state <= LOCKED;
                         end
                     end
                     LOAD_WORDS: begin
-                        if (nibble_index == 3'd5) begin
+                        if (last_word_nibble) begin
                             nibble_index <= 3'd0;
                             if ({1'b0, write_addr} == program_length - 9'd1)
                                 state <= extended && data_length != 0 ? LOAD_DATA : WAIT_RUN;
                             else
                                 write_addr <= write_addr + 8'd1;
                         end else begin
-                            word_shift   <= {sampled_data, word_shift[19:4]};
+                            word_shift   <= {sampled_data, word_shift[27:4]};
                             nibble_index <= nibble_index + 3'd1;
                         end
                     end

@@ -3,7 +3,7 @@ module vicarius_engine (
     input  wire        rst_n,
     input  wire        write_en,
     input  wire [7:0]  write_addr,
-    input  wire [23:0] write_data,
+    input  wire [31:0] write_data,
     input  wire        preload_en,
     input  wire [5:0]  preload_addr,
     input  wire [7:0]  preload_data,
@@ -12,7 +12,8 @@ module vicarius_engine (
     input  wire        run,
     input  wire [7:0]  pin_in,
     output wire [7:0]  pin_out,
-    output wire [7:0]  pin_oe
+    output wire [7:0]  pin_oe,
+    output reg  [7:0]  event_tags
 );
     reg [7:0] software_pin_out, software_pin_oe;
     reg [7:0] data_memory [0:63];
@@ -35,7 +36,8 @@ module vicarius_engine (
     reg [15:0] timer_deadline;
     reg        elapsed_match;
 
-    wire [23:0] instruction;
+    wire [31:0] fetched_word;
+    wire [23:0] instruction = fetched_word[23:0];
     wire [15:0] duration = instruction[15:0];
     wire [3:0] opcode = instruction[23:20];
     wire [2:0] pin = instruction[19:17];
@@ -245,16 +247,15 @@ module vicarius_engine (
         .A_CLK(clk), .A_MEN(rst_n && (write_en || fetch)),
         .A_WEN(write_en), .A_REN(!write_en),
         .A_ADDR(write_en ? write_addr : next_pc[7:0]),
-        .A_DIN({8'd0, write_data}), .A_DLY(1'b1), .A_DOUT(sram_word), .A_BM(32'hffffffff),
+        .A_DIN(write_data), .A_DLY(1'b1), .A_DOUT(sram_word), .A_BM(32'hffffffff),
         .A_BIST_CLK(1'b0), .A_BIST_EN(1'b0), .A_BIST_MEN(1'b0),
         .A_BIST_WEN(1'b0), .A_BIST_REN(1'b0), .A_BIST_ADDR(8'd0),
         .A_BIST_DIN(32'd0), .A_BIST_BM(32'd0)
     );
-    assign instruction = sram_word[23:0];
-    wire _unused_sram = &{1'b0, sram_word[31:24]};
+    assign fetched_word = sram_word;
 `else
-    reg [23:0] program_memory [0:255];
-    assign instruction = program_memory[pc[7:0]];
+    reg [31:0] program_memory [0:255];
+    assign fetched_word = program_memory[pc[7:0]];
     always @(posedge clk) begin
         if (write_en)
             program_memory[write_addr] <= write_data;
@@ -263,6 +264,18 @@ module vicarius_engine (
 
     always @(posedge clk)
         pc <= next_pc;
+
+    // Commit is independent of a PC change: a self-jump is a valid event.
+    // A rejected burst advances for error handling but emits no marker.
+    always @(posedge clk) begin
+        if (!rst_n || run)
+            event_tags <= 8'd0;
+        else if (running && clocks_left == 16'd0 && pc < program_length &&
+                 ((advance && !burst_fault) || jump || call || ret))
+            event_tags <= fetched_word[31:24];
+        else
+            event_tags <= 8'd0;
+    end
 
     // Clear the validity bits on reset so uninitialized memory reads as zero.
     always @(posedge clk) begin

@@ -20,11 +20,12 @@ def _read_frame(path):
         raise ValueError("Missing word count or run nibble")
     word_count = frame[0] | (frame[1] << 4)
     if word_count == 0:
-        if len(frame) < 8 or frame[2] != 1:
+        if len(frame) < 8 or frame[2] not in (1, 2):
             raise ValueError("Invalid extended frame header")
         word_count = 1 + (frame[3] | (frame[4] << 4))
         data_count = frame[5] | (frame[6] << 4)
-        if data_count > 64 or len(frame) != 8 + 6 * word_count + 2 * data_count or frame[-1] != 0xA:
+        word_nibbles = 8 if frame[2] == 2 else 6
+        if data_count > 64 or len(frame) != 8 + word_nibbles * word_count + 2 * data_count or frame[-1] != 0xA:
             raise ValueError("Invalid extended frame length or RUN nibble")
         return frame
     program_end = 2 + 6 * word_count

@@ -108,8 +108,8 @@ class LoaderHost:
                 return
         raise AssertionError(f"No ACK for nibble {nibble:X}")
 
-    async def start(self, program, *, data=(), extended=False):
-        frame = upload_nibbles(program, data=data, extended=extended)
+    async def start(self, program, *, data=(), extended=False, marked=False):
+        frame = upload_nibbles(program, data=data, extended=extended, marked=marked)
         for nibble in frame[:-1]:
             await self.send(nibble)
             assert int(self.dut.uio_oe.value) == 0
@@ -130,6 +130,16 @@ class LoaderHost:
             values.append(int(self.dut.uio_out.value))
             await FallingEdge(self.dut.clk)
         return values
+
+    async def sample_marker(self):
+        """Read both halves of the same registered marker before the next edge."""
+        self.dut.ui_in.value = self.request << 4
+        await Timer(1, unit="ns")
+        low = (int(self.dut.uo_out.value) >> 1) & 15
+        self.dut.ui_in.value = (self.request << 4) | 32
+        await Timer(1, unit="ns")
+        high = (int(self.dut.uo_out.value) >> 1) & 15
+        return low | (high << 4)
 
 
 @cocotb.test()
@@ -1083,7 +1093,7 @@ async def read_uart_echo(dut):
 @cocotb.test()
 async def test_loader_bounds_and_reset(dut):
     host = LoaderHost(dut)
-    for header in ((0, 0, 2), (1, 8)):  # Unsupported version and oversized legacy frame.
+    for header in ((0, 0, 3), (1, 8)):  # Unsupported version and oversized legacy frame.
         await host.reset()
         for nibble in [*header, *upload_nibbles([drive(1, 4)])]:
             await host.send(nibble)
@@ -5143,3 +5153,131 @@ async def test_spi_buffer_bounds_and_rx_capture(dut):
         await ClockCycles(dut.clk, 16, rising=False)
         assert int(dut.uio_oe.value) & (1 << 5)
         assert int(dut.uio_out.value) & (1 << 5)
+
+
+@cocotb.test()
+async def test_h1_marked_words_all_addresses(dut):
+    host = LoaderHost(dut, clock_ps=16_666)
+    program = [drive(i & 1, 1) for i in range(256)]
+    # Compare the complete cycle trace with the extended version 1 image.
+    traces = []
+    for marked in (False, True):
+        await host.reset()
+        words = [word | (i << 24) for i, word in enumerate(program)] if marked else program
+        await host.start(words, marked=marked)
+        trace, tags = [], []
+        for _ in range(262):
+            trace.append((int(dut.uio_out.value), int(dut.uio_oe.value)))
+            tags.append(await host.sample_marker())
+            await FallingEdge(dut.clk)
+        traces.append(trace)
+        assert [tag for tag in tags if tag] == (list(range(1, 256)) if marked else [])
+        enabled = next(i for i, (_, oe) in enumerate(trace) if oe)
+        assert trace[enabled:enabled + 256] == [(i & 1, 1) for i in range(256)]
+        if marked:
+            assert tags[enabled:enabled + 256] == list(range(256))
+        assert trace[-1] == (1, 1)
+    assert traces[0] == traces[1]
+
+
+@cocotb.test()
+async def test_h1_marked_commits_and_stalls(dut):
+    host = LoaderHost(dut, clock_ps=16_666)
+    await host.reset()
+    words = [
+        drive(1, 5, pin=0), wait_edge(1, 1), shift_in(2, 1, 2, data_pin=3),
+        *configure_burst(4, tx=4, rx=5, clock=6), burst_transfer(1, timed_tx=True),
+        jump(6),
+    ]
+    tags = [1, 2, 4, 8, 16, 32, 128]
+    await host.start([word | tag << 24 for word, tag in zip(words, tags)],
+                     marked=True, data=b"\xA5")
+    seen = []
+    async def observe(clocks):
+        for _ in range(clocks):
+            tag = await host.sample_marker()
+            if tag:
+                seen.append(tag)
+            await FallingEdge(dut.clk)
+    await observe(15)
+    assert seen == [1]
+    dut.uio_in.value = 2
+    await observe(8)
+    assert seen == [1, 2]
+    dut.uio_in.value = 6
+    await observe(8)
+    assert seen == [1, 2]
+    dut.uio_in.value = 2
+    await observe(8)
+    dut.uio_in.value = 6
+    await observe(12)
+    assert seen == [1, 2, 4, 8, 16]
+    await observe(64)
+    assert seen[:6] == [1, 2, 4, 8, 16, 32]
+    assert len(seen) > 7 and all(value == 128 for value in seen[6:])
+    await host.reset()
+    assert await host.sample_marker() == 0
+
+
+@cocotb.test()
+async def test_h1_marked_loader_reject_and_reset(dut):
+    host = LoaderHost(dut, clock_ps=16_666)
+    word = drive(1, 1) | 0xFF000000
+    frame = upload_nibbles([word], marked=True, data=bytes(range(64)))
+    # Stop in the header, word, preload and immediately before RUN.
+    for cutoff in (3, 8, 13, 16, len(frame) - 1):
+        await host.reset()
+        for nibble in frame[:cutoff]:
+            await host.send(nibble)
+        await ClockCycles(dut.clk, 12, rising=False)
+        assert int(dut.uio_oe.value) == 0
+        assert await host.sample_marker() == 0
+    await host.reset()
+    for bad in ([0, 0, 3], [0, 0, 2, 0, 0, 1, 4], frame[:-1] + [0xB]):
+        for nibble in bad + [0xA]:
+            await host.send(nibble)
+        await ClockCycles(dut.clk, 8, rising=False)
+        assert int(dut.uio_oe.value) == 0
+        assert await host.sample_marker() == 0
+        await host.reset()
+    # HALT, invalid instruction, rejected burst and out-of-range jump.
+    for invalid in (HALT, 1, jump(255)):
+        await host.reset()
+        await host.start([invalid | 0xFF000000], marked=True)
+        for _ in range(10):
+            assert await host.sample_marker() == 0
+            await FallingEdge(dut.clk)
+    await host.reset()
+    await host.start([burst_transfer(1, timed_tx=True) | 0xFF000000, HALT], marked=True)
+    for _ in range(10):
+        assert await host.sample_marker() == 0
+        await FallingEdge(dut.clk)
+
+
+@cocotb.test()
+async def test_h1_marked_branch_and_full_preload(dut):
+    host = LoaderHost(dut, clock_ps=16_666)
+    program = [HALT] * 256
+    program[0] = 0x01000000 | call(128)
+    program[1] = 0x02000000 | jump(255)
+    program[128:133] = [
+        0x04000000 | data_seek(63), 0x08000000 | data_read(),
+        0x10000000 | branch_eq(0xAB, 132), HALT, 0x20A40000,
+    ]
+    program[255] = 0x40110001
+    await host.reset()
+    await host.start(program, data=bytes(range(63)) + b"\xAB", marked=True)
+    tags = []
+    for _ in range(24):
+        value = await host.sample_marker()
+        if value:
+            tags.append(value)
+        await FallingEdge(dut.clk)
+    assert tags == [1, 4, 8, 16, 32, 2, 64]
+    assert int(dut.uio_oe.value) == int(dut.uio_out.value) == 1
+    # Re-upload old instructions over previously marked locations.
+    await host.reset()
+    await host.start([drive(1, 1), drive(0, 1)])
+    for _ in range(10):
+        assert await host.sample_marker() == 0
+        await FallingEdge(dut.clk)

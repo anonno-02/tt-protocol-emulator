@@ -1,11 +1,12 @@
 ## How it works
 
-Vicarius V0.5 is a programmable digital I/O engine for Tiny Tapeout. It executes up to **256 uploaded 24-bit instructions** and stores up to **64 bytes of packet data**. Programs can sample or update the eight bidirectional pins, wait for edges, or run buffered transfers. The frozen buffered RTL passed the 60 MHz SRAM build, post-route setup, hold and slew checks, and Tiny Tapeout precheck.
+Vicarius is a programmable digital I/O engine for Tiny Tapeout. It executes up to **256 uploaded 24-bit instructions** and stores up to **64 bytes of packet data**. The V1.0 H1 development branch adds eight event bits per instruction word. Programs can sample or update the eight bidirectional pins, wait for edges, or run buffered transfers. The previous frozen V0.5 RTL passed the 60 MHz SRAM build, post-route setup, hold and slew checks, and Tiny Tapeout precheck. V1.0 physical qualification is planned.
 
 | Interface | Pins | Purpose |
 | --- | --- | --- |
 | Loader data | `ui_in[3:0]` | One nibble per request |
 | Loader handshake | `ui_in[4]`, `uo_out[0]` | Request and acknowledgment |
+| Event observation (H1) | `ui_in[5]`, `uo_out[4:1]` | Select low or high nibble of the registered marker |
 | Protocol pins | `uio[7:0]` | Programmable inputs, outputs, and open-drain signals |
 
 Hold request low during reset. Set the nibble, toggle request, and hold the data until acknowledgment matches request. Upload the instruction count and words, then the optional packet data. The final run nibble starts execution. Reset releases the pins and prepares the loader for the next program.

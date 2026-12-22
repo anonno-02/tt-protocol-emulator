@@ -21,7 +21,8 @@ module tt_um_top_ggly_frvr (
     wire [5:0] preload_addr;
     wire [7:0] preload_data;
     wire [8:0] program_length;
-    wire [23:0] write_data;
+    wire [31:0] write_data;
+    wire [7:0] event_tags;
 
     vicarius_loader loader (
         .clk(clk),
@@ -54,10 +55,13 @@ module tt_um_top_ggly_frvr (
         .run(run),
         .pin_in(uio_in),
         .pin_out(uio_out),
-        .pin_oe(uio_oe)
+        .pin_oe(uio_oe),
+        .event_tags(event_tags)
     );
 
-    assign uo_out  = {7'b0, ack};
-    wire _unused = &{1'b0, ena, ui_in[7:5]};
+    // Select a nibble of the registered marker for pin-level verification.
+    // Legacy words have zero tags. The selector never affects execution.
+    assign uo_out  = {3'b0, (ui_in[5] ? event_tags[7:4] : event_tags[3:0]), ack};
+    wire _unused = &{1'b0, ena, ui_in[7:6]};
 
 endmodule

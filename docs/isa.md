@@ -33,6 +33,23 @@ Multi-nibble fields are sent least significant nibble first. The loader acknowle
 
 An extended frame starts with the nibbles `0 0 1`, followed by two nibbles for the instruction count minus one, two for the data byte count, the instruction words, the data bytes, and the RUN nibble `A`. The limits are 256 instruction words and 64 data bytes. A zero data count omits the data bytes. The generator automatically uses this format for larger uploads. Use `extended=True` when a smaller upload needs extended instructions or the expanded data address space.
 
+### V1.0 marked words (H1)
+
+The single-engine development branch accepts version 2. The prefix is `0 0 2`, with the same word count minus one and data count fields as version 1. Each word has eight nibbles, least significant first. Bits 23–0 carry the existing instruction. Bits 31–24 carry eight independent event bits. Versions 0 (legacy) and 1 retain six nibbles per word and clear the marker byte on every write.
+
+```python
+from assembler import Assembler
+from uart_program import drive, HALT, print_upload
+
+program = Assembler()
+program.label("output_started")
+program.emit(drive(1, 5), HALT)
+words = program.assemble(markers={"output_started": 0x81})
+print_upload(words, marked=True)
+```
+
+The explicit `marked=True` selects version 2 even when all masks are zero. The existing encoders still accept 24-bit instructions. A marker belongs to a committed instruction, and the engine registers the mask on the execution edge. A timed drive emits on its first clock. A wait, shift or accepted burst emits on completion. A self-jump emits once on each executed clock. HALT, invalid instructions, rejected burst requests, reset and stalls produce zero. In H1, `ui_in[5]` selects the low (0) or high (1) nibble of the current registered mask on `uo_out[4:1]`. For adjacent committed instructions the output can be nonzero on consecutive clocks. Sample once per clock. This temporary pin interface supports observable RTL and future gate-level checks. The final trace readout interface is planned separately.
+
 ## Instruction set
 
 Instructions are 24 bits wide. Bit 23 is the most significant bit. Branch destinations are zero-based addresses within the uploaded program. Unsupported encodings and out-of-range destinations stop execution.

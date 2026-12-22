@@ -144,6 +144,10 @@ The routed standard-cell area is about 1.47 times the local mapped area. The two
 
 ## Area and optimization choices
 
+### H1 measured logic increment
+
+Using the same hierarchical Yosys mapping and slow Liberty library as V0.5, the single-engine H1 implementation maps to 97,914.17 µm² of standard cells versus 96,230.82 µm² for V0.5. The estimated increment is 1,683.35 µm² (1.75%) before placement. Sequential cells increase from 966 to 983. The physical instruction SRAM remains the same 256 × 32 macro. The increase includes the versioned loader, eight registered marker bits and the temporary pin observation mux. H2 should incorporate this measured increment when replacing the shared-control area allowances. Routed timing and cell area are still pending.
+
 Row use counts standard cells against the placement rows left after SRAM clearance. Core use includes the physical macro area. The [60% placement target](../src/config.json) is a planning reference. It does not establish that the layout routes or meets timing.
 
 | Budget item | Standard | Adverse |

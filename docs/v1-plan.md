@@ -1,6 +1,6 @@
 # Vicarius V1.0 implementation and competition plan
 
-**Current step — H1, ready to start.** The design study is complete. V1.0 RTL work has not started. Freeze one verified hardware target before adding any new protocol family. Then demonstrate how much new behavior users can upload to that exact hardware.
+**Current step — H2, ready to start.** H1 is complete on `codex/v1-hardware`. The latest V0.5 software snapshot is preserved at `fd4cf42` on `codex/v0.5-firmware`. All 118 cocotb tests passed on each memory variant. Freeze one verified hardware target before adding any new protocol family.
 
 [Hardware checkpoints](#hardware-checkpoints) · [Freeze checklist](#freeze-checklist) · [Protocol queue](#protocol-queue) · [Release calendar](#release-calendar) · [Submission checklist](#submission-checklist)
 
@@ -42,8 +42,8 @@ Work in order. Each row is one focused implementation checkpoint. Record the evi
 
 | ID | Deliverable | Exit evidence | State |
 | --- | --- | --- | --- |
-| H1 | Preserve the baseline, finalize the versioned upload format and implement marked words on **one** engine. Update the assembler, loader, testbench, file lists and both memory variants. | Round-trip old and new frames. Reject incomplete or invalid uploads with pins released. Test first and last addresses, zero markers, all marker bits and reset mid-load. Emit once per committed operation, including self-jumps, completed waits and bursts. Compare legacy pin traces and measure single-engine area. | Next |
-| H2 | Add the second engine, private stores, atomic arm/start and static pin ownership. | Prove legacy 8+0 behavior, both split modes, independent stalls, no writes across banks, no output contention and simultaneous reset. Run SPI and DHT22 together at 60 MHz before enabling reactions. | Queued |
+| H1 | Preserve the baseline, finalize the versioned upload format and implement marked words on **one** engine. Update the assembler, loader, testbench, file lists and both memory variants. | Round-trip old and new frames. Reject incomplete or invalid uploads with pins released. Test first and last addresses, zero markers, all marker bits and reset mid-load. Emit once per committed operation, including self-jumps, completed waits and bursts. Compare legacy pin traces and measure single-engine area. | Complete |
+| H2 | Add the second engine, private stores, atomic arm/start and static pin ownership. | Prove legacy 8+0 behavior, both split modes, independent stalls, no writes across banks, no output contention and simultaneous reset. Run SPI and DHT22 together at 60 MHz before enabling reactions. | Next |
 | H3 | Implement both timing rules, status inputs and the reactive demo. | Compare decisions to the [reference model](../tools/event_model.py). Cover coincident tags, overlap, rearm, timer limits and exact four-clock feedback. Measure the two-engine design without recorders. Review synthesis and global-route timing before adding trace logic. | Queued |
 | H4 | Add the event recorder alone and host readback. | Verify merged tags, long-gap records, timestamps, full and lost flags, readback isolation and offline replay. Save a reproducible event-only candidate and its measured costs. | Queued |
 | H5 | Verify the waveform recorder alone. Add the host VCD exporter. | Compare against an independent pin monitor. Exercise all trigger sources, dividers 1, 6, 60, 600 and 1,024, early triggers, retriggers, wrap, pre-trigger counts 0, 128 and 255, manual stop and reset. Measure controller area and SRAM routing. | Queued |
@@ -154,3 +154,4 @@ Update the active row, evidence and next step after each checkpoint. Keep only v
 | Step | Revision and configuration | Evidence | Decision and next action |
 | --- | --- | --- | --- |
 | Study | V0.5 hardware `9b23dc76`, V1.0 proposed | [Area and event study](v1-area-budget.md#reproduce-the-study), 11 Python checks | H1 next. No V1.0 RTL or physical claim. |
+| H1 | `codex/v1-hardware`, one engine, V0.5 software snapshot `fd4cf42` | [118/118 cocotb RTL tests per variant](../test/README.md#v10-h1-verification), 5/5 assembler and host-parser tests, 11/11 study checks. Local synthesis 97,914 µm² mapped cells. | Passed. H2 next. Physical qualification deferred to the planned physical gates. |

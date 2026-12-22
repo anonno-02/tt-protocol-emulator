@@ -1,7 +1,9 @@
 import pytest
+import importlib.util
+from pathlib import Path
 
 from assembler import Assembler
-from uart_program import HALT, branch_byte, branch_eq, drive, jump, print_upload
+from uart_program import HALT, branch_byte, branch_eq, drive, jump, print_upload, upload_nibbles
 
 
 def test_labels_resolve_forward_and_backward_without_using_slots():
@@ -56,3 +58,39 @@ def test_slot_limit_and_stderr_report(capsys):
     captured = capsys.readouterr()
     assert captured.err == "Instructions: 1/128 slots used (127 free)\n"
     assert captured.out == "1 0 0 0 0 0 0 0 B 1 0 0 F A\n"
+
+
+def test_marked_frame_and_symbolic_tags():
+    program = Assembler()
+    program.label("entry")
+    program.target(jump, "entry")
+    assert program.assemble() == [jump(0)]
+    marked = program.assemble(markers={"entry": 0xAB})
+    assert marked == [0xAB000000 | jump(0)]
+    frame = upload_nibbles(marked, marked=True, data=b"\xFE")
+    assert frame == [0, 0, 2, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0xA, 0xB, 0xA, 0xE, 0xF, 0xA]
+    assert upload_nibbles([jump(0)], extended=True) == [0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xA, 0xA]
+    with pytest.raises(ValueError, match="24 bits"):
+        upload_nibbles(marked)
+    with pytest.raises(ValueError, match="32 bits"):
+        upload_nibbles([1 << 32], marked=True)
+    with pytest.raises(ValueError, match="eight-bit"):
+        program.assemble(markers={"entry": 256})
+    with pytest.raises(ValueError, match="Unknown instruction label"):
+        program.assemble(markers={"missing": 1})
+
+
+def test_board_loader_frame_validation(tmp_path):
+    path = Path(__file__).resolve().parents[1] / "examples" / "demoboard_loader.py"
+    spec = importlib.util.spec_from_file_location("demoboard_loader", path)
+    loader = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(loader)
+    upload = tmp_path / "program.nibbles"
+    for options in ({}, {"extended": True}, {"marked": True}):
+        word = 0xAB000000 | drive(1, 1) if options.get("marked") else drive(1, 1)
+        frame = upload_nibbles([word], data=b"\xFE", **options)
+        upload.write_text(" ".join(f"{n:X}" for n in frame))
+        assert loader._read_frame(upload) == frame
+        upload.write_text(" ".join(f"{n:X}" for n in frame[:-2] + [0xA]))
+        with pytest.raises(ValueError):
+            loader._read_frame(upload)

@@ -6,10 +6,12 @@
 
 | Check | Result |
 | --- | --- |
-| Flip-flop RTL regression | 114/114 passed |
-| SRAM RTL regression | 114/114 passed |
-| Assembler | 3/3 passed |
-| Frozen SRAM layout at 60 MHz | GDS and precheck passed; see [corner results](#framed-buffered-rtl-freeze-at-60-mhz) |
+| V1.0 H1 flip-flop RTL regression | 118/118 passed |
+| V1.0 H1 SRAM RTL regression | 118/118 passed |
+| Assembler and host frame validation | 5/5 passed |
+| V1.0 study tests | 11/11 passed |
+| V0.5 frozen SRAM layout at 60 MHz | GDS and precheck passed; see [corner results](#framed-buffered-rtl-freeze-at-60-mhz) |
+| V1.0 H1 physical implementation | Pending |
 | [GitHub gate-level regression at `16634b5`](https://github.com/anonno-02/tt-protocol-emulator/actions/runs/50525945731/job/155907425882) | 87/87 passed |
 | Standalone JTAG clock sweep | Passed with each instruction memory |
 | Targeted Classic CAN transmission, reception, on-chip framing and active transactions | 10/10 passed with each instruction memory |
@@ -17,7 +19,29 @@
 | DHT11/DHT22 response, repeated transactions and boundaries | 5/5 passed with each instruction memory |
 | Physical bench | Pending |
 
-The latest full local RTL regression includes the six JTAG, ten CAN, six 1-Wire and five DHT tests added after the 87-test gate-level run. All 114 expected test cases passed on each memory implementation, with zero failures and zero skipped, missing or duplicate test cases. To reduce elapsed time, the local run distributed the independent tests across five groups per memory variant, with up to eight simulator processes running concurrently. The complete test lists and individual cocotb XML results were checked for exact coverage. The standard Python runner remains the entry point for an unfiltered full suite. To run a protocol subset, set `COCOTB_TEST_FILTER` to `test_can_`, `test_jtag_`, `test_onewire_` or `test_dht` before starting the runner. Clear the filter for a full regression.
+### V1.0 H1 verification
+
+The total of 118 tests comprises the 114-test V0.5 inventory and four H1 checks at a nominal 60 MHz. The unsupported-version fixture now rejects version 3 because version 2 is implemented. The suite exercises legacy and extended uploads and marked words on both memory models. Six independent groups per variant ran with up to eight concurrent simulators. The XML inventory had zero failures, skips, missing cases or duplicates.
+
+| H1 test | Observation |
+| --- | --- |
+| All addresses | All 256 masks and words, including address 255, compare cycle by cycle against an unmarked image |
+| Commit and stall | Timed drive, qualified wait, two-bit shift, buffered TX, self-jumps and reset |
+| Rejected and interrupted frames | Unsupported version, oversized preload, incorrect RUN, partial header/word/preload, HALT, invalid instruction, rejected burst and invalid target |
+| Branch and preload | High-address call/return and jump, complete 64-byte preload, fresh legacy upload over marked SRAM locations |
+
+| H1 local regression | Passed | Failed | Skipped | Summed test runtime |
+| --- | ---: | ---: | ---: | ---: |
+| Flip-flop memory | 118 | 0 | 0 | 41m 12s |
+| SRAM memory | 118 | 0 | 0 | 42m 10s |
+
+Elapsed time across both variants was 14m 01s. Local reports and captured FSTs are under `test/sim_build/v1-h1-regression/`. The `sram/h1/marker_trace.csv` and `marker_trace.png` files show the execution of the marked wait, shift, burst and self-jump example. Use `COCOTB_TEST_FILTER=test_h1_` for only the new checks. Clear the filter for the full suite.
+
+The V0.5 source manifest still matches tag `v0.5` and local firmware snapshot `fd4cf42` on `codex/v0.5-firmware`. The H1 branch contains three modified HDL files. Its independent synthesis maps to 97,914.17 µm², up 1.75% from the V0.5 mapping. The SRAM footprint is unchanged. Physical timing and precheck of H1 remain pending.
+
+### Historical V0.5 regression
+
+The final V0.5 local RTL regression included the six JTAG, ten CAN, six 1-Wire and five DHT tests added after the 87-test gate-level run. All 114 expected test cases passed on each memory implementation, with zero failures and zero skipped, missing or duplicate test cases. The local run distributed the independent tests across five groups per memory variant, with up to eight simulator processes running concurrently.
 
 | Local RTL regression | Passed | Failed | Skipped | Summed test runtime |
 | --- | ---: | ---: | ---: | ---: |
