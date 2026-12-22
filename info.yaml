@@ -32,7 +32,7 @@ pinout:
   ui[3]: "LOAD_D3"
   ui[4]: "LOAD_REQ"
   ui[5]: "EVENT_HIGH_NIBBLE"
-  ui[6]: ""
+  ui[6]: "EVENT_BANK_B"
   ui[7]: ""
 
   # Outputs

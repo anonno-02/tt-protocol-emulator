@@ -1,13 +1,15 @@
 ## How it works
 
-Vicarius is a programmable digital I/O engine for Tiny Tapeout. It executes up to **256 uploaded 24-bit instructions** and stores up to **64 bytes of packet data**. The V1.0 H1 development branch adds eight event bits per instruction word. Programs can sample or update the eight bidirectional pins, wait for edges, or run buffered transfers. The previous frozen V0.5 RTL passed the 60 MHz SRAM build, post-route setup, hold and slew checks, and Tiny Tapeout precheck. V1.0 physical qualification is planned.
+Vicarius is a programmable digital I/O engine for Tiny Tapeout. The V1.0 H2 development branch has two independent engines, each with 256 uploaded 24-bit instructions, eight event bits per word and 64 writable packet bytes. A shared nibble loader supports legacy images and two-image launch. Programs can sample or update their allocated bidirectional pins, wait for edges, or run buffered transfers. The previous frozen V0.5 RTL passed the 60 MHz SRAM build, post-route setup, hold and slew checks, and Tiny Tapeout precheck. V1.0 physical qualification is planned.
 
 | Interface | Pins | Purpose |
 | --- | --- | --- |
 | Loader data | `ui_in[3:0]` | One nibble per request |
 | Loader handshake | `ui_in[4]`, `uo_out[0]` | Request and acknowledgment |
-| Event observation (H1) | `ui_in[5]`, `uo_out[4:1]` | Select low or high nibble of the registered marker |
+| Event observation | `ui_in[6:5]`, `uo_out[4:1]` | Select marker nibble (bit 5) and engine (bit 6) |
 | Protocol pins | `uio[7:0]` | Programmable inputs, outputs, and open-drain signals |
+
+Legacy images own all eight protocol pins. Dual images select 6+2 or 4+4 ownership at upload, with both engines starting on the final RUN delimiter. The H2 simulation demonstrates a 2.5 MHz SPI exchange on pins 0–4 while a DHT22 responder drives pin 6.
 
 Hold request low during reset. Set the nibble, toggle request, and hold the data until acknowledgment matches request. Upload the instruction count and words, then the optional packet data. The final run nibble starts execution. Reset releases the pins and prepares the loader for the next program.
 

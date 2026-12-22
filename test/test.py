@@ -70,7 +70,7 @@ from uart_program import (
     branch_data_end, branch_eq, branch_pin, data_read, data_read_indexed, data_seek,
     data_write, data_write_indexed,
     call, drive, jump, load_byte, open_drain, sample_in, set_pins, shift_in, shift_out,
-    uart_echo, uart_tx, upload_nibbles, wait_edge,
+    dual_upload_nibbles, uart_echo, uart_tx, upload_nibbles, wait_edge,
 )
 
 
@@ -110,6 +110,9 @@ class LoaderHost:
 
     async def start(self, program, *, data=(), extended=False, marked=False):
         frame = upload_nibbles(program, data=data, extended=extended, marked=marked)
+        await self.start_frame(frame)
+
+    async def start_frame(self, frame):
         for nibble in frame[:-1]:
             await self.send(nibble)
             assert int(self.dut.uio_oe.value) == 0
@@ -131,12 +134,13 @@ class LoaderHost:
             await FallingEdge(self.dut.clk)
         return values
 
-    async def sample_marker(self):
+    async def sample_marker(self, *, bank_b=False):
         """Read both halves of the same registered marker before the next edge."""
-        self.dut.ui_in.value = self.request << 4
+        select = 64 if bank_b else 0
+        self.dut.ui_in.value = (self.request << 4) | select
         await Timer(1, unit="ns")
         low = (int(self.dut.uo_out.value) >> 1) & 15
-        self.dut.ui_in.value = (self.request << 4) | 32
+        self.dut.ui_in.value = (self.request << 4) | select | 32
         await Timer(1, unit="ns")
         high = (int(self.dut.uo_out.value) >> 1) & 15
         return low | (high << 4)
@@ -1093,7 +1097,7 @@ async def read_uart_echo(dut):
 @cocotb.test()
 async def test_loader_bounds_and_reset(dut):
     host = LoaderHost(dut)
-    for header in ((0, 0, 3), (1, 8)):  # Unsupported version and oversized legacy frame.
+    for header in ((0, 0, 4), (1, 8)):  # Unsupported version and oversized legacy frame.
         await host.reset()
         for nibble in [*header, *upload_nibbles([drive(1, 4)])]:
             await host.send(nibble)
@@ -1693,7 +1697,7 @@ async def test_spi_mode0_exchange(dut):
 
 
 async def run_spi_peripheral(dut, mode, reply, *, half_bit=HALF_BIT_CLOCKS, half_period_ps=None,
-                             continuous=False, lsb_first=False):
+                             continuous=False, lsb_first=False, drive_miso=None):
     """Drive MISO on the shift edge and capture MOSI on the sample edge."""
     idle, sample_level = [(0, 1), (0, 0), (1, 0), (1, 1)][mode]
     bit_order = range(8) if lsb_first else range(7, -1, -1)
@@ -1704,6 +1708,9 @@ async def run_spi_peripheral(dut, mode, reply, *, half_bit=HALF_BIT_CLOCKS, half
     last_edge_ps = None
     deselected = False
     edge_count = 0
+    if drive_miso is None:
+        def drive_miso(bit):
+            dut.uio_in.value = bit << MISO
 
     for tick in range(20 * half_bit * len(reply) + 3 * half_bit):
         await FallingEdge(dut.clk)
@@ -1718,7 +1725,7 @@ async def run_spi_peripheral(dut, mode, reply, *, half_bit=HALF_BIT_CLOCKS, half
                 assert sck == idle
                 selected_at = tick
                 if sample_level != idle:  # CPHA=0 needs the first MISO bit before the first edge.
-                    dut.uio_in.value = bits[0] << MISO
+                    drive_miso(bits[0])
             if sck != previous_sck:
                 edge_ps = int(get_sim_time(unit="ps"))
                 edge_count += 1
@@ -1736,7 +1743,7 @@ async def run_spi_peripheral(dut, mode, reply, *, half_bit=HALF_BIT_CLOCKS, half
                     assert enables & (1 << MOSI)
                     received.append((levels >> MOSI) & 1)
                 elif len(received) < len(bits):
-                    dut.uio_in.value = bits[len(received)] << MISO
+                    drive_miso(bits[len(received)])
         elif selected_at is not None and not deselected:
             assert sck == idle
             assert edge_count == 2 * len(bits)
@@ -4059,25 +4066,32 @@ async def test_hardware_burst_rejects_invalid_request(dut):
 class DhtHost:
     """Drive the host start pulse and decode the resolved single-wire response."""
 
-    def __init__(self, dut):
+    def __init__(self, dut, *, loader=None, pin=DHT_DATA, drive_input=None):
         self.dut = dut
-        self.loader = LoaderHost(dut, clock_ps=16_666)
+        self.loader = loader if loader is not None else LoaderHost(dut, clock_ps=16_666)
+        self.mask = 1 << pin
+        self.drive_input = drive_input
         self.master_low = False
         self.device_low = False
         self.edges = []
 
     def resolve(self):
-        mask = 1 << DHT_DATA
+        mask = self.mask
         enables = int(self.dut.uio_oe.value)
         outputs = int(self.dut.uio_out.value)
-        assert enables & ~mask == 0, "DHT enabled an unrelated pin"
+        if self.drive_input is None:
+            assert enables & ~mask == 0, "DHT enabled an unrelated pin"
         assert not (enables & outputs & mask), "DHT drove the bus high"
         low = bool(enables & mask)
         assert not (low and self.master_low), "DHT started driving before host release"
         if low != self.device_low:
             self.edges.append((int(get_sim_time(unit="ps")), low))
             self.device_low = low
-        self.dut.uio_in.value = 0 if self.master_low or low else mask
+        level = int(not (self.master_low or low))
+        if self.drive_input is None:
+            self.dut.uio_in.value = level * mask
+        else:
+            self.drive_input(level)
 
     async def watch(self, signal):
         while True:
@@ -4151,7 +4165,7 @@ class DhtHost:
             lows.append(low)
             highs.append(high)
         assert abs((times[-1] - times[-2]) / 1_000_000 - 50) < 0.1
-        assert not self.device_low and int(self.dut.uio_oe.value) == 0
+        assert not self.device_low and (int(self.dut.uio_oe.value) & self.mask) == 0
         frame = bytes(int("".join(str(bit) for bit in bits[index:index + 8]), 2)
                       for index in range(0, 40, 8))
         assert frame[4] == sum(frame[:4]) & 255, f"Invalid DHT checksum: {frame.hex()}"
@@ -5233,7 +5247,7 @@ async def test_h1_marked_loader_reject_and_reset(dut):
         assert int(dut.uio_oe.value) == 0
         assert await host.sample_marker() == 0
     await host.reset()
-    for bad in ([0, 0, 3], [0, 0, 2, 0, 0, 1, 4], frame[:-1] + [0xB]):
+    for bad in ([0, 0, 4], [0, 0, 2, 0, 0, 1, 4], frame[:-1] + [0xB]):
         for nibble in bad + [0xA]:
             await host.send(nibble)
         await ClockCycles(dut.clk, 8, rising=False)
@@ -5281,3 +5295,143 @@ async def test_h1_marked_branch_and_full_preload(dut):
     for _ in range(10):
         assert await host.sample_marker() == 0
         await FallingEdge(dut.clk)
+
+
+@cocotb.test()
+async def test_h2_atomic_launch_and_pin_modes(dut):
+    host = LoaderHost(dut, clock_ps=16_666)
+    for mode, a_mask, b_mask in ((1, 0x3F, 0xC0), (2, 0x0F, 0xF0)):
+        await host.reset()
+        # Both programs deliberately attempt to drive every local pin.
+        a = [0x11000000 | set_pins(255, enables=255, levels=255), HALT]
+        b = [0xA2000000 | set_pins(255, enables=255, levels=0),
+             wait_edge(0, 1), set_pins(1, enables=0, levels=0), HALT]
+        frame = dual_upload_nibbles(a, b, mode=mode)
+        await host.start_frame(frame)
+        first = None
+        for _ in range(12):
+            oe = int(dut.uio_oe.value)
+            if oe:
+                first = oe
+                assert int(dut.uio_out.value) == a_mask
+                assert await host.sample_marker() == 0x11
+                assert await host.sample_marker(bank_b=True) == 0xA2
+                break
+            await FallingEdge(dut.clk)
+        assert first == a_mask | b_mask
+        await ClockCycles(dut.clk, 8, rising=False)
+        assert int(dut.uio_oe.value) == 255
+        # The input on physical 6 reaches B local 0. A has halted.
+        dut.uio_in.value = 0x40
+        await ClockCycles(dut.clk, 10, rising=False)
+        assert int(dut.uio_oe.value) == 0xBF
+        assert int(dut.uio_out.value) == a_mask
+        # The locked loader cannot change ownership or relaunch either engine.
+        for nibble in (0, 0, 3, 2 if mode == 1 else 1, 0xA):
+            await host.send(nibble)
+        assert int(dut.uio_oe.value) == 0xBF
+        await host.reset()
+        assert int(dut.uio_oe.value) == 0
+        dut.uio_in.value = 0
+    # Legacy mode gets all eight physical pins back.
+    await host.start([set_pins(255, enables=255, levels=0xA5), HALT])
+    await ClockCycles(dut.clk, 5, rising=False)
+    assert int(dut.uio_oe.value) == 255 and int(dut.uio_out.value) == 0xA5
+
+
+@cocotb.test()
+async def test_h2_private_storage_and_masked_inputs(dut):
+    host = LoaderHost(dut, clock_ps=16_666)
+    def image(value, denied_pin, output_pin):
+        words = [HALT] * 256
+        words[0:14] = [data_seek(63), data_read(), branch_eq(value, 4), HALT,
+                       branch_pin(denied_pin, 0, 6), HALT,
+                       data_seek(63), load_byte(value ^ 0xFF), data_write(),
+                       data_seek(63), data_read(), branch_eq(value ^ 0xFF, 13),
+                       HALT, jump(255)]
+        words[255] = drive(1, 1, pin=output_pin)
+        return words
+    for mode, a_denied, b_denied, b_output, expected in (
+        (1, 6, 2, 1, 0x81), (2, 4, 4, 3, 0x21),
+    ):
+        await host.reset()
+        dut.uio_in.value = 255
+        await host.start_frame(dual_upload_nibbles(
+            image(0xA5, a_denied, 0), image(0x5A, b_denied, b_output),
+            mode=mode, data_a=bytes(63) + b"\xA5", data_b=bytes(63) + b"\x5A"))
+        await ClockCycles(dut.clk, 20, rising=False)
+        assert int(dut.uio_oe.value) == int(dut.uio_out.value) == expected
+        await host.reset()
+    # Unassigned local inputs read zero even if other pins are externally high.
+
+
+@cocotb.test()
+async def test_h2_incomplete_invalid_and_reset(dut):
+    host = LoaderHost(dut, clock_ps=16_666)
+    a = [drive(1, 1)]
+    b = [drive(1, 1), HALT]
+    frame = dual_upload_nibbles(a, b, mode=1, data_b=b"\xFF")
+    arm = 4 + 4 + 8 + 1
+    for partial in (frame[:4], frame[:arm], frame[:-1],
+                    [0, 0, 3, 0, 0xA], frame[:arm-1] + [0xB, 0xA],
+                    frame[:arm] + [0, 0, 1, 4, 0xA], frame[:-1] + [0xB, 0xA]):
+        await host.reset()
+        for nibble in partial:
+            await host.send(nibble)
+            assert int(dut.uio_oe.value) == 0
+        await ClockCycles(dut.clk, 8, rising=False)
+        assert int(dut.uio_oe.value) == 0
+        assert await host.sample_marker() == 0
+        assert await host.sample_marker(bank_b=True) == 0
+    await host.reset()
+    await host.start_frame(frame)
+    await ClockCycles(dut.clk, 8, rising=False)
+    assert int(dut.uio_oe.value) == 0x41
+    await host.reset()
+    # Reset both engines during long active holds, then return to legacy mode.
+    await host.start_frame(dual_upload_nibbles([drive(1, 1000)], [drive(0, 1000)], mode=1))
+    await ClockCycles(dut.clk, 8, rising=False)
+    assert int(dut.uio_oe.value) == 0x41
+    await host.reset()
+    await host.start([drive(1, 1, pin=7)])
+    await ClockCycles(dut.clk, 5, rising=False)
+    assert int(dut.uio_oe.value) == 0x80
+
+
+@cocotb.test()
+async def test_h2_simultaneous_spi_dht22_60mhz(dut):
+    loader = LoaderHost(dut, clock_ps=16_666)
+    inputs = 0
+    def drive_input(pin, level):
+        nonlocal inputs
+        inputs = (inputs & ~(1 << pin)) | (level << pin)
+        dut.uio_in.value = inputs
+
+    sensor = DhtHost(dut, loader=loader, pin=6, drive_input=lambda level: drive_input(6, level))
+    monitors = [cocotb.start_soon(sensor.watch(pin)) for pin in (dut.uio_oe, dut.uio_out)]
+    tx, expected = b"\x96\x00\xA7", b"\x35\xFF\xC2"
+    try:
+        for mode, lsb, reply in ((0, False, expected), (3, True, b"\x35\xFF\xC3")):
+            await loader.reset()
+            sensor.master(False)
+            a, data_a = spi_burst_packet(tx, expected, mode=mode, bus_hz=2_500_000,
+                                         start=61, lsb_first=lsb, start_delay_clocks=51_240)
+            b, data_b = dht_sensor(model="dht22", humidity_tenths=658, temperature_tenths=-123)
+            await loader.start_frame(dual_upload_nibbles(
+                a, b, mode=1, data_a=data_a, data_b=data_b, pins_a=range(5), pins_b=(0,)))
+            async def spi_exchange_during_preamble():
+                await Timer(853, unit="us")
+                assert sensor.device_low, "SPI did not start during the DHT response"
+                result = await run_spi_peripheral(
+                    dut, mode, reply, half_bit=12, half_period_ps=200_000,
+                    continuous=True, lsb_first=lsb, drive_miso=lambda bit: drive_input(MISO, bit))
+                assert sensor.device_low, "DHT preamble ended during SPI"
+                return result
+            spi = cocotb.start_soon(spi_exchange_during_preamble())
+            await Timer(20, unit="us")
+            assert await sensor.read(800, phase_ps=4_167) == bytes.fromhex("0292807b8f")
+            assert await spi == (tx, reply == expected)
+            assert int(dut.uio_oe.value) & 0xC0 == 0
+    finally:
+        for monitor in monitors:
+            monitor.cancel()

@@ -19,6 +19,10 @@ SRAM_INPUT_BUFFER_SITES = {
     "A_DIN[23]": [323.52, 139.86],
     "A_WEN": [206.88, 147.42],
 }
+# Keep the second macro on the same Metal4 stripe phase and legal row grid.
+# The 674.4 um separation is 15 stripe pitches and 1,405 cell sites.
+# Both sets of ECO sites must be checked against the H3 placement.
+SRAM_X_OFFSETS = {"engine.imem": 0.0, "engine_b.imem": 674.4}
 
 
 def main():
@@ -41,14 +45,19 @@ def main():
                 "+OpenROAD.GlobalRouting": "Odb.InsertECOBuffers",
             }},
             "INSERT_ECO_BUFFERS": [
-                {"target": f"engine.imem/{pin}", "buffer": "sg13cmos5l_buf_8", "placement": site}
+                {"target": f"{instance}/{pin}", "buffer": "sg13cmos5l_buf_8",
+                 "placement": [round(site[0] + offset, 2), site[1]]}
+                for instance, offset in SRAM_X_OFFSETS.items()
                 for pin, site in SRAM_INPUT_BUFFER_SITES.items()
             ],
             "RUN_POST_GRT_RESIZER_TIMING": True,
             # Allow delay repair upstream of the buffer and keep its output as the macro's driver.
             "RSZ_DONT_TOUCH_RX": r"^eco_buffer_[0-9]+(_net)?$",
             "MACROS": {MACRO: {
-                "instances": {"engine.imem": {"location": [3.36, 3.78], "orientation": "FS"}},
+                "instances": {
+                    instance: {"location": [round(3.36 + offset, 2), 3.78], "orientation": "FS"}
+                    for instance, offset in SRAM_X_OFFSETS.items()
+                },
                 "gds": [f"{base}/gds/{MACRO}.gds"],
                 "lef": [f"{base}/lef/{MACRO}.lef"],
                 "spice": [f"{base}/cdl/{MACRO}.cdl"],
@@ -62,7 +71,8 @@ def main():
             "PDN_CFG": "dir::pdn_cfg.tcl",
             "STA_EXTRA_CORNER_TCL_FILE": "dir::sram_input_slew.tcl",
             "PDN_MACRO_CONNECTIONS": [
-                r"engine\.imem VPWR VGND ^VDD(ARRAY)?!$ ^VSS!$",
+                rf"{re.escape(instance)} VPWR VGND ^VDD(ARRAY)?!$ ^VSS!$"
+                for instance in SRAM_X_OFFSETS
             ],
             # Follow the example's stripe geometry. The custom step connects
             # macro rails after the standard PDN step's connectivity check.

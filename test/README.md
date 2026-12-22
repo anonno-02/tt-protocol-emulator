@@ -6,12 +6,12 @@
 
 | Check | Result |
 | --- | --- |
-| V1.0 H1 flip-flop RTL regression | 118/118 passed |
-| V1.0 H1 SRAM RTL regression | 118/118 passed |
+| V1.0 H2 flip-flop RTL regression | 122/122 passed |
+| V1.0 H2 SRAM RTL regression | 122/122 passed |
 | Assembler and host frame validation | 5/5 passed |
 | V1.0 study tests | 11/11 passed |
 | V0.5 frozen SRAM layout at 60 MHz | GDS and precheck passed; see [corner results](#framed-buffered-rtl-freeze-at-60-mhz) |
-| V1.0 H1 physical implementation | Pending |
+| V1.0 H2 physical implementation | Pending |
 | [GitHub gate-level regression at `16634b5`](https://github.com/anonno-02/tt-protocol-emulator/actions/runs/50525945731/job/155907425882) | 87/87 passed |
 | Standalone JTAG clock sweep | Passed with each instruction memory |
 | Targeted Classic CAN transmission, reception, on-chip framing and active transactions | 10/10 passed with each instruction memory |
@@ -19,9 +19,29 @@
 | DHT11/DHT22 response, repeated transactions and boundaries | 5/5 passed with each instruction memory |
 | Physical bench | Pending |
 
+### V1.0 H2 verification
+
+The 122-test inventory retains all 118 H1 cases and adds four tests of the dual-engine implementation at a nominal 60 MHz. The version rejection tests now use unsupported version 4 because version 3 is implemented. Seven independent groups per memory variant ran with up to eight concurrent simulators. XML coverage was checked for every expected case.
+
+| H2 test | Verified behavior |
+| --- | --- |
+| Atomic launch and pin modes | Both engines first drive on the same cycle with independent markers; 6+2 and 4+4 mappings, masked outputs, independent wait, locked ownership and legacy 8+0 recovery |
+| Private memory | Independent program location 255, preload and runtime write/read at data byte 63, masked input behavior in both split modes |
+| Incomplete and invalid frames | Partial A/B image, bad mode, delimiter and data count, reset while both engines drive, legacy recovery |
+| Concurrent SPI/DHT22 | SPI at 2.5 MHz in mode 0 MSB-first and mode 3 LSB-first, three bytes under continuous CS, correct or mismatched reply while DHT22 responds |
+
+The DHT22 frame in both concurrent cases was `02 92 80 7B 8F`, with 29.954 µs response delay, 79.997/80.080 µs preamble, 49.998 µs data lows and 26.066–70.097 µs data highs. The independent SPI model verified 48 clock edges, the transmitted bytes `96 00 A7` and match status for both replies. The captured SRAM trace shows DHT22 output enable asserted and DQ low during the entire 9.6496 µs SPI chip-select interval. The [dual-image generator](../test/dual_program.py) reproduces the example.
+
+| H2 full local regression | Passed | Failed | Skipped | Summed test runtime |
+| --- | ---: | ---: | ---: | ---: |
+| Flip-flop memory | 122 | 0 | 0 | 54m 44s |
+| SRAM memory | 122 | 0 | 0 | 56m 07s |
+
+Elapsed time across both variants was 18m 34s. There were no missing or duplicated tests. Local results and FSTs are in `test/sim_build/v1-h2-regression/`, including `sram/h2/concurrent_spi_dht22.csv` and `concurrent_spi_dht22.png`. The filter `COCOTB_TEST_FILTER=test_h2_` selects the four H2 tests. Five assembler/host-parser tests and eleven architecture study tests passed. Hierarchical synthesis with the slow CMOS5L Liberty library mapped 190,327.31 µm² of standard cells, 1,896 sequential cells and two SRAM macros. Placement and timing qualification remain pending. The hardening preparation has been checked locally for both macro names, stripe-phase geometry and SRAM input report targets.
+
 ### V1.0 H1 verification
 
-The total of 118 tests comprises the 114-test V0.5 inventory and four H1 checks at a nominal 60 MHz. The unsupported-version fixture now rejects version 3 because version 2 is implemented. The suite exercises legacy and extended uploads and marked words on both memory models. Six independent groups per variant ran with up to eight concurrent simulators. The XML inventory had zero failures, skips, missing cases or duplicates.
+The H1 total of 118 tests comprised the 114-test V0.5 inventory and four H1 checks at a nominal 60 MHz. The unsupported-version fixture used version 3 at H1. The suite exercised legacy and extended uploads and marked words on both memory models. Six independent groups per variant ran with up to eight concurrent simulators. The XML inventory had zero failures, skips, missing cases or duplicates.
 
 | H1 test | Observation |
 | --- | --- |

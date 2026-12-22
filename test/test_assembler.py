@@ -3,7 +3,7 @@ import importlib.util
 from pathlib import Path
 
 from assembler import Assembler
-from uart_program import HALT, branch_byte, branch_eq, drive, jump, print_upload, upload_nibbles
+from uart_program import HALT, branch_byte, branch_eq, drive, jump, print_upload, upload_nibbles, dual_upload_nibbles
 
 
 def test_labels_resolve_forward_and_backward_without_using_slots():
@@ -94,3 +94,18 @@ def test_board_loader_frame_validation(tmp_path):
         upload.write_text(" ".join(f"{n:X}" for n in frame[:-2] + [0xA]))
         with pytest.raises(ValueError):
             loader._read_frame(upload)
+    a, b = [drive(1, 1)], [0xAB000000 | drive(0, 1)]
+    frame = dual_upload_nibbles(a, b, mode=1, data_a=b"\xA5", data_b=b"\x5A",
+                               pins_a=(5,), pins_b=(1,))
+    upload.write_text(" ".join(f"{n:X}" for n in frame))
+    assert loader._read_frame(upload) == frame
+    for partial in (frame[:-1], frame[:3] + [0] + frame[4:], frame + [0]):
+        upload.write_text(" ".join(f"{n:X}" for n in partial))
+        with pytest.raises(ValueError):
+            loader._read_frame(upload)
+    with pytest.raises(ValueError, match="allocation"):
+        dual_upload_nibbles(a, b, mode=2, pins_a=(4,))
+    with pytest.raises(ValueError, match="allocation"):
+        dual_upload_nibbles(a, b, mode=1, pins_b=(2,))
+    with pytest.raises(ValueError, match="Dual mode"):
+        dual_upload_nibbles(a, b, mode=0)

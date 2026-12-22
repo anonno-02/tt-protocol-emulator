@@ -6,6 +6,8 @@
 
 Vicarius V0.5 runs one uploaded program at a time. The [loader](../src/loader.v) receives nibbles from the host. The [engine](../src/engine.v) executes the uploaded words, reads synchronized pins, and updates output levels and directions. The [top-level wrapper](../src/project.v) connects them to the Tiny Tapeout pads.
 
+The V1.0 H2 candidate instantiates the same engine twice and shares its loader. Each engine has a separate 256-word instruction memory and 64-byte packet buffer. The wrapper applies the upload-selected pin allocation and broadcasts the launch pulse. See [dual-image loading](#v10-dual-images-h2).
+
 ```mermaid
 flowchart LR
     host["Host"] --> loader["Nibble loader"]
@@ -50,9 +52,32 @@ print_upload(words, marked=True)
 
 The explicit `marked=True` selects version 2 even when all masks are zero. The existing encoders still accept 24-bit instructions. A marker belongs to a committed instruction, and the engine registers the mask on the execution edge. A timed drive emits on its first clock. A wait, shift or accepted burst emits on completion. A self-jump emits once on each executed clock. HALT, invalid instructions, rejected burst requests, reset and stalls produce zero. In H1, `ui_in[5]` selects the low (0) or high (1) nibble of the current registered mask on `uo_out[4:1]`. For adjacent committed instructions the output can be nonzero on consecutive clocks. Sample once per clock. This temporary pin interface supports observable RTL and future gate-level checks. The final trace readout interface is planned separately.
 
+### V1.0 dual images (H2)
+
+Version 3 shares one nibble loader between two private engines. The format is:
+
+| Field | Nibbles |
+| --- | --- |
+| Prefix | `0 0 3` |
+| Locked pin mode | `1` for 6+2 or `2` for 4+4 |
+| A image | Two count-minus-one nibbles, two data-count nibbles, eight nibbles per word, two per byte, `A` to arm |
+| B image | Same fields, then final `A` to launch both engines |
+
+The image fields use the version-2 representation. Each image has 1–256 words and 0–64 data bytes. A's arm delimiter switches the shared loader to B, resetting its address and data cursors. The final delimiter pulses RUN for both engines on the same core clock. Reset releases the eight physical pins and returns the loader to version detection. Bad modes, counts and delimiters lock the loader until reset. An incomplete image remains inactive while the loader awaits more nibbles.
+
+| Mode | Lane A local pins | Lane B local pins |
+| --- | --- | --- |
+| Legacy or version 1/2 | 0–7 → physical 0–7 | Held reset |
+| Version 3 mode 1 | 0–5 → physical 0–5 | 0–1 → physical 6–7 |
+| Version 3 mode 2 | 0–3 → physical 0–3 | 0–1 → physical 6–7, 2–3 → physical 4–5 |
+
+Unassigned logical inputs read zero. Outputs from unassigned local pins cannot drive another lane's physical pins. Ownership is fixed until reset. The engines have independent instruction and working memories, timers, program counters and buffered transfer hardware. For marker inspection, `ui_in[6]` selects A (0) or B (1) in split modes and `ui_in[5]` selects the low or high nibble on `uo_out[4:1]`.
+
+Use `dual_upload_nibbles(program_a, program_b, mode=1, data_a=..., data_b=..., pins_a=..., pins_b=...)` from `uart_program.py`. Pin declarations are lane-local and checked against the chosen mode. The host parser validates both image lengths and delimiters. The board loader defaults version 3 to 60 MHz. Older images retain the 20 MHz default, with an explicit clock override available. The H2 format is for the V1.0 development revision.
+
 ## Instruction set
 
-Instructions are 24 bits wide. Bit 23 is the most significant bit. Branch destinations are zero-based addresses within the uploaded program. Unsupported encodings and out-of-range destinations stop execution.
+Instructions are 24 bits wide. Bit 23 is the most significant instruction bit. Branch destinations are zero-based addresses within each uploaded program. Unsupported encodings and out-of-range destinations stop execution.
 
 Extended frames enable the following address bits. The low seven target bits stay in bits 6–0. The short forms of `BRANCH_BYTE` and `BRANCH_EQ` retain their existing ranges.
 

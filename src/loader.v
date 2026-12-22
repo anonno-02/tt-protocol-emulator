@@ -11,6 +11,9 @@ module vicarius_loader (
     output reg  [5:0]  preload_addr,
     output wire [7:0]  preload_data,
     output reg  [8:0]  program_length,
+    output reg  [8:0]  program_length_b,
+    output reg  [1:0]  pin_mode,
+    output reg         bank_b,
     output reg         extended,
     output reg         run
 );
@@ -22,7 +25,8 @@ module vicarius_loader (
                      DATA_LENGTH_LOW  = 4'd5,
                      DATA_LENGTH_HIGH = 4'd6,
                      LOAD_DATA        = 4'd7,
-                     VERSION          = 4'd8;
+                     VERSION          = 4'd8,
+                     DUAL_MODE        = 4'd9;
 
     reg [3:0] state;
     reg req_meta, req_sync;
@@ -37,6 +41,7 @@ module vicarius_loader (
     // gives the registered data a full cycle to settle before it is consumed.
     wire received = req_sync != ack;
     wire [7:0] requested_length = {sampled_data, length_low};
+    wire [8:0] current_length = bank_b ? program_length_b : program_length;
     wire last_word_nibble = nibble_index == (marked_words ? 3'd7 : 3'd5);
     assign write_data = marked_words ? {sampled_data, word_shift} :
                         {8'd0, sampled_data, word_shift[27:8]};
@@ -61,6 +66,9 @@ module vicarius_loader (
             data_length    <= 7'd0;
             extended       <= 1'b0;
             program_length <= 9'd0;
+            program_length_b <= 9'd0;
+            pin_mode       <= 2'd0;
+            bank_b         <= 1'b0;
         end else begin
             req_meta <= req;
             req_sync <= req_meta;
@@ -76,7 +84,10 @@ module vicarius_loader (
                     end
                     LENGTH_HIGH: begin
                         if (extended) begin
-                            program_length <= {1'b0, requested_length} + 9'd1;
+                            if (bank_b)
+                                program_length_b <= {1'b0, requested_length} + 9'd1;
+                            else
+                                program_length <= {1'b0, requested_length} + 9'd1;
                             state <= DATA_LENGTH_LOW;
                         end else if (requested_length == 0) begin
                             state <= VERSION;
@@ -92,6 +103,18 @@ module vicarius_loader (
                             extended <= 1'b1;
                             marked_words <= sampled_data == 4'd2;
                             state <= LENGTH_LOW;
+                        end else if (sampled_data == 4'd3) begin
+                            extended <= 1'b1;
+                            marked_words <= 1'b1;
+                            state <= DUAL_MODE;
+                        end else begin
+                            state <= LOCKED;
+                        end
+                    end
+                    DUAL_MODE: begin
+                        if (sampled_data == 4'd1 || sampled_data == 4'd2) begin
+                            pin_mode <= sampled_data[1:0];
+                            state <= LENGTH_LOW;
                         end else begin
                             state <= LOCKED;
                         end
@@ -99,7 +122,7 @@ module vicarius_loader (
                     LOAD_WORDS: begin
                         if (last_word_nibble) begin
                             nibble_index <= 3'd0;
-                            if ({1'b0, write_addr} == program_length - 9'd1)
+                            if ({1'b0, write_addr} == current_length - 9'd1)
                                 state <= extended && data_length != 0 ? LOAD_DATA : WAIT_RUN;
                             else
                                 write_addr <= write_addr + 8'd1;
@@ -110,8 +133,19 @@ module vicarius_loader (
                     end
                     WAIT_RUN: begin
                         if (sampled_data == 4'hA) begin
-                            run   <= 1'b1;
-                            state <= LOCKED;
+                            if (pin_mode != 2'd0 && !bank_b) begin
+                                // Arm A, then parse B using a fresh set of upload cursors.
+                                bank_b <= 1'b1;
+                                write_addr <= 8'd0;
+                                preload_addr <= 6'd0;
+                                data_length <= 7'd0;
+                                nibble_index <= 3'd0;
+                                state <= LENGTH_LOW;
+                            end else begin
+                                // Both banks are complete. One launch edge for both engines.
+                                run <= 1'b1;
+                                state <= LOCKED;
+                            end
                         end else if (!extended && sampled_data == 4'hB && data_length == 0) begin
                             state <= DATA_LENGTH_LOW;
                         end else if (extended) begin

@@ -262,6 +262,19 @@ def print_upload(program, *, data=(), extended=False, marked=False):
     print(" ".join(f"{nibble:X}" for nibble in frame))
 
 
+def dual_upload_nibbles(program_a, program_b, *, mode, data_a=(), data_b=(),
+                        pins_a=(), pins_b=()):
+    """Encode version 3 with local pin declarations and private marked images."""
+    if type(mode) is not int or mode not in (1, 2):
+        raise ValueError("Dual mode must be 1 (6+2) or 2 (4+4)")
+    for pins, limit in ((pins_a, 6 if mode == 1 else 4), (pins_b, 2 if mode == 1 else 4)):
+        if any(type(pin) is not int or not 0 <= pin < limit for pin in pins):
+            raise ValueError("Declared local pin outside selected allocation")
+    a = upload_nibbles(program_a, data=data_a, marked=True)
+    b = upload_nibbles(program_b, data=data_b, marked=True)
+    return [0, 0, 3, mode, *a[3:], *b[3:]]
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description="Print a UART transmit or receive-and-echo frame.")
     mode = parser.add_mutually_exclusive_group(required=True)

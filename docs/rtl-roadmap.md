@@ -2,7 +2,7 @@
 
 **Vicarius V0.5 is the frozen release baseline.** A burst instruction transfers bits while the instruction engine waits. The uploaded program selects responses and controls protocol state. [RTL freeze](../test/README.md#framed-buffered-rtl-freeze-at-60-mhz)
 
-**V1.0 H1 is complete.** Version 2 marked instruction uploads pass the full 118-test RTL regression on both memory variants. H2 adds the second engine and locked pin ownership. [H1 verification](../test/README.md#v10-h1-verification)
+**V1.0 H2 is complete.** Two independently programmed engines passed the full 122-test RTL regression on both memory variants. Version 3 provides a shared upload interface, simultaneous launch and locked pin ownership. The 60 MHz concurrent SPI/DHT22 demo passes. Next is H3 timing rules, registered feedback and physical feasibility. [H2 verification](../test/README.md#v10-h2-verification)
 
 Follow the [V1.0 implementation and freeze plan](v1-plan.md) first. The [architecture study](v1-area-budget.md) targets two engines, two timing checks and four 256 × 32 SRAMs at 60 MHz on 8×4 tiles. Measure the core, each recorder alone and then both together. The event-only build is the first fallback. Only V0.5 has physical implementation results. Hold new protocol families until the hardware decision.
 

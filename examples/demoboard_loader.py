@@ -9,6 +9,17 @@ REQUEST_BIT = 0x10
 ACK_BIT = 0x01
 
 
+def _extended_image(frame, offset, word_nibbles):
+    if len(frame) < offset + 5:
+        raise ValueError("Incomplete image header")
+    words = 1 + (frame[offset] | (frame[offset + 1] << 4))
+    data = frame[offset + 2] | (frame[offset + 3] << 4)
+    end = offset + 4 + word_nibbles * words + 2 * data
+    if data > 64 or end >= len(frame) or frame[end] != 0xA:
+        raise ValueError("Invalid extended image length or delimiter")
+    return end + 1, words
+
+
 def _read_frame(path):
     with open(path) as program:
         tokens = program.read().split()
@@ -20,12 +31,16 @@ def _read_frame(path):
         raise ValueError("Missing word count or run nibble")
     word_count = frame[0] | (frame[1] << 4)
     if word_count == 0:
-        if len(frame) < 8 or frame[2] not in (1, 2):
+        if len(frame) < 8 or frame[2] not in (1, 2, 3):
             raise ValueError("Invalid extended frame header")
-        word_count = 1 + (frame[3] | (frame[4] << 4))
-        data_count = frame[5] | (frame[6] << 4)
-        word_nibbles = 8 if frame[2] == 2 else 6
-        if data_count > 64 or len(frame) != 8 + word_nibbles * word_count + 2 * data_count or frame[-1] != 0xA:
+        if frame[2] == 3:
+            if frame[3] not in (1, 2):
+                raise ValueError("Invalid dual-engine pin mode")
+            end, _ = _extended_image(frame, 4, 8)
+            end, _ = _extended_image(frame, end, 8)
+        else:
+            end, _ = _extended_image(frame, 3, 8 if frame[2] == 2 else 6)
+        if end != len(frame):
             raise ValueError("Invalid extended frame length or RUN nibble")
         return frame
     program_end = 2 + 6 * word_count
@@ -50,11 +65,16 @@ def _hold_reset(board):
         board.clock_project_once()
 
 
-def load_vicarius(path, timeout_us=100_000):
+def load_vicarius(path, timeout_us=100_000, clock_hz=None):
     """Reset Vicarius, load the frame, and leave it running. Return the word count."""
     if not 1 <= timeout_us <= 1_000_000:
         raise ValueError("ACK timeout must be between 1 and 1,000,000 microseconds")
     frame = _read_frame(path)
+    dual = frame[:3] == [0, 0, 3]
+    if clock_hz is None:
+        clock_hz = 60_000_000 if dual else CLOCK_HZ
+    if clock_hz not in (20_000_000, 60_000_000):
+        raise ValueError("Select a 20 MHz or 60 MHz project clock")
 
     from ttboard.demoboard import DemoBoard
     from ttboard.mode import RPMode
@@ -82,10 +102,10 @@ def load_vicarius(path, timeout_us=100_000):
             raise RuntimeError("LOAD_ACK stayed high during reset")
 
         board.reset_project(False)
-        board.clock_project_PWM(CLOCK_HZ)
-        clock_hz = board.auto_clocking_freq
-        if clock_hz != CLOCK_HZ:
-            raise RuntimeError("Expected a 20 MHz project clock, got %d Hz" % clock_hz)
+        board.clock_project_PWM(clock_hz)
+        actual_hz = board.auto_clocking_freq
+        if actual_hz != clock_hz:
+            raise RuntimeError("Expected %d Hz project clock, got %d Hz" % (clock_hz, actual_hz))
 
         request = 0
         for index, nibble in enumerate(frame, 1):
@@ -105,4 +125,8 @@ def load_vicarius(path, timeout_us=100_000):
             print("Could not reset Vicarius after upload failure:", reset_error)
         raise
 
+    if dual:
+        end, count_a = _extended_image(frame, 4, 8)
+        _, count_b = _extended_image(frame, end, 8)
+        return count_a + count_b
     return 1 + (frame[3] | (frame[4] << 4)) if frame[:2] == [0, 0] else frame[0] | (frame[1] << 4)

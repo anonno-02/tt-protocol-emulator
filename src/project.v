@@ -20,9 +20,17 @@ module tt_um_top_ggly_frvr (
     wire [7:0] write_addr;
     wire [5:0] preload_addr;
     wire [7:0] preload_data;
-    wire [8:0] program_length;
+    wire [8:0] program_length, program_length_b;
+    wire [1:0] pin_mode;
+    wire bank_b;
     wire [31:0] write_data;
-    wire [7:0] event_tags;
+    wire [7:0] event_tags, event_tags_b;
+    wire split = pin_mode != 2'd0;
+    wire balanced = pin_mode == 2'd2;
+    wire [7:0] input_a = {split ? 2'b0 : uio_in[7:6],
+                          balanced ? 2'b0 : uio_in[5:4], uio_in[3:0]};
+    wire [7:0] input_b = {4'b0, balanced ? uio_in[5:4] : 2'b0, uio_in[7:6]};
+    wire [7:0] out_a, oe_a, out_b, oe_b;
 
     vicarius_loader loader (
         .clk(clk),
@@ -37,6 +45,9 @@ module tt_um_top_ggly_frvr (
         .preload_addr(preload_addr),
         .preload_data(preload_data),
         .program_length(program_length),
+        .program_length_b(program_length_b),
+        .pin_mode(pin_mode),
+        .bank_b(bank_b),
         .extended(extended),
         .run(run)
     );
@@ -44,24 +55,50 @@ module tt_um_top_ggly_frvr (
     vicarius_engine engine (
         .clk(clk),
         .rst_n(rst_n),
-        .write_en(write_en),
+        .write_en(write_en && !bank_b),
         .write_addr(write_addr),
         .write_data(write_data),
-        .preload_en(preload_en),
+        .preload_en(preload_en && !bank_b),
         .preload_addr(preload_addr),
         .preload_data(preload_data),
         .program_length(program_length),
         .extended(extended),
         .run(run),
-        .pin_in(uio_in),
-        .pin_out(uio_out),
-        .pin_oe(uio_oe),
+        .pin_in(input_a),
+        .pin_out(out_a),
+        .pin_oe(oe_a),
         .event_tags(event_tags)
     );
 
+    vicarius_engine engine_b (
+        .clk(clk),
+        .rst_n(rst_n && split),
+        .write_en(write_en && bank_b),
+        .write_addr(write_addr),
+        .write_data(write_data),
+        .preload_en(preload_en && bank_b),
+        .preload_addr(preload_addr),
+        .preload_data(preload_data),
+        .program_length(program_length_b),
+        .extended(1'b1),
+        .run(run && split),
+        .pin_in(input_b),
+        .pin_out(out_b),
+        .pin_oe(oe_b),
+        .event_tags(event_tags_b)
+    );
+
+    // Lane B's local pins 0/1 map to physical 6/7 in both split modes.
+    // Local pins 2/3 additionally map to physical 4/5 in balanced mode.
+    assign uio_out = {split ? out_b[1:0] : out_a[7:6],
+                      balanced ? out_b[3:2] : out_a[5:4], out_a[3:0]};
+    assign uio_oe  = {split ? oe_b[1:0] : oe_a[7:6],
+                      balanced ? oe_b[3:2] : oe_a[5:4], oe_a[3:0]};
+
     // Select a nibble of the registered marker for pin-level verification.
     // Legacy words have zero tags. The selector never affects execution.
-    assign uo_out  = {3'b0, (ui_in[5] ? event_tags[7:4] : event_tags[3:0]), ack};
-    wire _unused = &{1'b0, ena, ui_in[7:6]};
+    wire [7:0] selected_tags = split && ui_in[6] ? event_tags_b : event_tags;
+    assign uo_out  = {3'b0, (ui_in[5] ? selected_tags[7:4] : selected_tags[3:0]), ack};
+    wire _unused = &{1'b0, ena, ui_in[7], out_b[7:4], oe_b[7:4]};
 
 endmodule

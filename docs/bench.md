@@ -2,7 +2,28 @@
 
 [Project overview](../README.md) · [Instruction reference](isa.md) · [Verification](../test/README.md) · [USB simulation guide](usb.md) · [Ethernet simulation guide](ethernet.md) · [CAN simulation guide](can.md)
 
-These demos run individually on Vicarius V0.5 and have been verified in digital simulation. Physical board and Arduino bench checks are pending. The included MicroPython loader sets the project clock to 20 MHz. The 60 MHz JTAG, SWD, CAN, 1-Wire, DHT, hardware-burst SPI, buffered USB and Ethernet results use a separate simulation clock.
+These individual demos run on Vicarius V0.5 and have been verified in digital simulation. Physical board and Arduino bench checks are pending. The included MicroPython loader defaults older uploads to 20 MHz and V1.0 dual images to 60 MHz, with an explicit clock selection available. The 60 MHz JTAG, SWD, CAN, 1-Wire, DHT, hardware-burst SPI, buffered USB and Ethernet results use a separate simulation clock.
+
+### V1.0 H2 concurrent SPI and DHT22
+
+Generate the same dual-image fixture used in the H2 simulation:
+
+```powershell
+python test/dual_program.py | Set-Content -Encoding ascii dual.nibbles
+```
+
+The version-3 image selects the 6+2 pin mode. At 60 MHz engine A waits 51,240 clocks (854 µs), then sends `96 00 A7` at 2.5 MHz and checks for `35 FF C2`. Engine B waits for an 800 µs host start pulse and reports 65.8% RH and −12.3 °C. The simulation starts the DHT host pulse approximately 20 µs after launch, placing the SPI exchange inside the 80 µs DHT low preamble. The expected sensor frame is `02 92 80 7B 8F`.
+
+| Physical pin | Function |
+| --- | --- |
+| UIO 0 | SPI MOSI |
+| UIO 1 | SPI MISO |
+| UIO 2 | SPI SCK |
+| UIO 3 | SPI CS_N |
+| UIO 4 | SPI reply match |
+| UIO 6 | Open-drain DHT22 data |
+
+Use a voltage-compatible SPI responder and DHT host with a pull-up on the sensor bus when hardware is available. The H2 fixture is simulation-verified on the V1.0 development branch. A fabricated V0.5 device accepts single-engine images only. [Dual-image format](isa.md#v10-dual-images-h2)
 
 ## Generate an upload file
 

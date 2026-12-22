@@ -119,7 +119,7 @@ def spi_packet(tx, expected_rx, *, mode=0, core_mhz=20):
 
 
 def spi_burst_packet(tx, expected_rx, *, mode, core_mhz=60, bus_hz=SPI_HZ, start=0,
-                     lsb_first=False):
+                     lsb_first=False, start_delay_clocks=0):
     """Use the hardware shifter and compare the replies after releasing CS."""
     tx, expected_rx = bytes(tx), bytes(expected_rx)
     if mode not in range(4) or core_mhz not in (20, 60):
@@ -134,6 +134,8 @@ def spi_burst_packet(tx, expected_rx, *, mode, core_mhz=60, bus_hz=SPI_HZ, start
 
     idle, phase = mode >> 1, mode & 1
     program = Assembler()
+    if start_delay_clocks:
+        program.emit(wait_clocks(start_delay_clocks))
     program.emit(drive(1, 1, CS_N), drive(idle, 1, SCK), data_seek(start),
                  *configure_burst(half, clock=SCK, tx=MOSI, rx=MISO, idle_high=bool(idle),
                                   sample_trailing=bool(phase), lsb_first=lsb_first),
