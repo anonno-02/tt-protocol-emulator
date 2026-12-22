@@ -23,6 +23,12 @@ module tt_um_top_ggly_frvr (
     wire [8:0] program_length, program_length_b;
     wire [1:0] pin_mode;
     wire bank_b;
+    wire [159:0] rule_config;
+    wire [3:0] feedback_select;
+    wire [1:0] rule_status_a, rule_status_b;
+    wire rule_overlap_a, rule_overlap_b;
+    wire [1:0] feedback_a = feedback_select[1:0] == 1 ? rule_status_a : rule_status_b;
+    wire [1:0] feedback_b = feedback_select[3:2] == 1 ? rule_status_a : rule_status_b;
     wire [31:0] write_data;
     wire [7:0] event_tags, event_tags_b;
     wire split = pin_mode != 2'd0;
@@ -48,6 +54,8 @@ module tt_um_top_ggly_frvr (
         .program_length_b(program_length_b),
         .pin_mode(pin_mode),
         .bank_b(bank_b),
+        .rule_config(rule_config),
+        .feedback_select(feedback_select),
         .extended(extended),
         .run(run)
     );
@@ -65,6 +73,8 @@ module tt_um_top_ggly_frvr (
         .extended(extended),
         .run(run),
         .pin_in(input_a),
+        .feedback_enable(split && feedback_select[1:0] != 0),
+        .feedback_status(feedback_a),
         .pin_out(out_a),
         .pin_oe(oe_a),
         .event_tags(event_tags)
@@ -83,9 +93,24 @@ module tt_um_top_ggly_frvr (
         .extended(1'b1),
         .run(run && split),
         .pin_in(input_b),
+        .feedback_enable(split && feedback_select[3:2] != 0),
+        .feedback_status(feedback_b),
         .pin_out(out_b),
         .pin_oe(oe_b),
         .event_tags(event_tags_b)
+    );
+
+    vicarius_timing_rule rule_a (
+        .clk(clk), .clear(!rst_n || run), .tags({event_tags_b, event_tags}),
+        .start_mask(rule_config[15:0]), .stop_mask(rule_config[31:16]),
+        .minimum(rule_config[55:32]), .maximum(rule_config[79:56]),
+        .status(rule_status_a), .overlap(rule_overlap_a)
+    );
+    vicarius_timing_rule rule_b (
+        .clk(clk), .clear(!rst_n || run), .tags({event_tags_b, event_tags}),
+        .start_mask(rule_config[95:80]), .stop_mask(rule_config[111:96]),
+        .minimum(rule_config[135:112]), .maximum(rule_config[159:136]),
+        .status(rule_status_b), .overlap(rule_overlap_b)
     );
 
     // Lane B's local pins 0/1 map to physical 6/7 in both split modes.
@@ -98,7 +123,9 @@ module tt_um_top_ggly_frvr (
     // Select a nibble of the registered marker for pin-level verification.
     // Legacy words have zero tags. The selector never affects execution.
     wire [7:0] selected_tags = split && ui_in[6] ? event_tags_b : event_tags;
-    assign uo_out  = {3'b0, (ui_in[5] ? selected_tags[7:4] : selected_tags[3:0]), ack};
+    wire [2:0] selected_rule = ui_in[6] ? {rule_overlap_b, rule_status_b} :
+                                          {rule_overlap_a, rule_status_a};
+    assign uo_out = {selected_rule, (ui_in[5] ? selected_tags[7:4] : selected_tags[3:0]), ack};
     wire _unused = &{1'b0, ena, ui_in[7], out_b[7:4], oe_b[7:4]};
 
 endmodule

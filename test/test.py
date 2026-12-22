@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 
 from pathlib import Path
+import sys
 from random import Random
 from zlib import crc32
 
@@ -19,6 +20,7 @@ from can_program import (
     decode_capture, standard_frame_bits, stuff_bits as can_stuff_bits,
 )
 from dht_program import DATA as DHT_DATA, dht_response, dht_sensor
+from dual_program import spi_dht22_image
 from ethernet_program import (
     CRC_FEEDBACK_MASK as ETHERNET_CRC_FEEDBACK, CRC_OK as ETHERNET_CRC_OK,
     CRC_ONE as ETHERNET_CRC_ONE,
@@ -70,7 +72,7 @@ from uart_program import (
     branch_data_end, branch_eq, branch_pin, data_read, data_read_indexed, data_seek,
     data_write, data_write_indexed,
     call, drive, jump, load_byte, open_drain, sample_in, set_pins, shift_in, shift_out,
-    dual_upload_nibbles, uart_echo, uart_tx, upload_nibbles, wait_edge,
+    dual_upload_nibbles, timed_dual_upload_nibbles, uart_echo, uart_tx, upload_nibbles, wait_edge, wait_clocks,
 )
 
 
@@ -144,6 +146,11 @@ class LoaderHost:
         await Timer(1, unit="ns")
         high = (int(self.dut.uo_out.value) >> 1) & 15
         return low | (high << 4)
+
+    async def sample_rule(self, rule=0):
+        self.dut.ui_in.value = (self.request << 4) | (rule << 6)
+        await Timer(1, unit="ns")
+        return (int(self.dut.uo_out.value) >> 5) & 7
 
 
 @cocotb.test()
@@ -1097,7 +1104,7 @@ async def read_uart_echo(dut):
 @cocotb.test()
 async def test_loader_bounds_and_reset(dut):
     host = LoaderHost(dut)
-    for header in ((0, 0, 4), (1, 8)):  # Unsupported version and oversized legacy frame.
+    for header in ((0, 0, 5), (1, 8)):  # Unsupported version and oversized legacy frame.
         await host.reset()
         for nibble in [*header, *upload_nibbles([drive(1, 4)])]:
             await host.send(nibble)
@@ -5247,7 +5254,7 @@ async def test_h1_marked_loader_reject_and_reset(dut):
         assert int(dut.uio_oe.value) == 0
         assert await host.sample_marker() == 0
     await host.reset()
-    for bad in ([0, 0, 4], [0, 0, 2, 0, 0, 1, 4], frame[:-1] + [0xB]):
+    for bad in ([0, 0, 5], [0, 0, 2, 0, 0, 1, 4], frame[:-1] + [0xB]):
         for nibble in bad + [0xA]:
             await host.send(nibble)
         await ClockCycles(dut.clk, 8, rising=False)
@@ -5432,6 +5439,154 @@ async def test_h2_simultaneous_spi_dht22_60mhz(dut):
             assert await sensor.read(800, phase_ps=4_167) == bytes.fromhex("0292807b8f")
             assert await spi == (tx, reply == expected)
             assert int(dut.uio_oe.value) & 0xC0 == 0
+    finally:
+        for monitor in monitors:
+            monitor.cancel()
+
+
+@cocotb.test()
+async def test_h3_timing_rules_match_reference(dut):
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tools"))
+    from event_model import Window, evaluate
+
+    host = LoaderHost(dut, clock_ps=16_666)
+    rules = ((1, 0x100, 2, 4), (0x100, 1, 0, 2))
+    # Same-cycle, early, both endpoints, late, missing stop, overlap and rearm.
+    streams = [[(0, 1), (gap, 0x100)] for gap in range(1, 6)]
+    streams += [[(0, 0x101)], [(0, 1)], [(0, 1), (1, 1), (2, 0x100),
+                                        (5, 1), (9, 0x100), (10, 1), (12, 0x100)]]
+    rng = Random(60)
+    streams += [[(i, mask) for i in range(24)
+                 if (mask := rng.choice((0, 0, 1, 0x100, 0x101, 2)))] for _ in range(10)]
+    for stream in streams:
+        await host.reset()
+        schedule = dict(stream)
+        words_a = [load_byte(0) | (schedule.get(i, 0) & 255) << 24 for i in range(32)]
+        words_b = [load_byte(0) | (schedule.get(i, 0) >> 8) << 24 for i in range(32)]
+        await host.start_frame(timed_dual_upload_nibbles(words_a, words_b, mode=1, rules=rules))
+        events, statuses = [], [[], []]
+        for cycle in range(45):
+            tags = await host.sample_marker()
+            tags |= (await host.sample_marker(bank_b=True)) << 8
+            if tags:
+                events.append((cycle, tags))
+            for rule in range(2):
+                statuses[rule].append(await host.sample_rule(rule))
+            await FallingEdge(dut.clk)
+        assert events == [(i + 2, mask) for i, mask in stream]
+        for rule, config in enumerate(rules):
+            verdicts, overlap = evaluate(Window(*config), events, 44)
+            changes = {}
+            for result in verdicts:
+                changes[result.start + 4] = 0
+                changes[result.visible] = {"pass": 1, "early": 2, "timeout": 3}[result.status]
+            expected = 0
+            for cycle, value in enumerate(statuses[rule]):
+                expected = changes.get(cycle, expected)
+                assert value & 3 == expected, (stream, rule, cycle, expected, value)
+            assert bool(statuses[rule][-1] & 4) == overlap
+
+
+@cocotb.test()
+async def test_h3_feedback_and_invalid_configuration(dut):
+    host = LoaderHost(dut, clock_ps=16_666)
+    # Start and stop coincide. At E+4 the branch still samples zero;
+    # at E+5 it sees the registered pass and proceeds to the drive.
+    a = [0x01000000 | load_byte(0), HALT]
+    b = [0x01000000 | wait_clocks(4), branch_pin(6, 1, 5),
+         branch_pin(6, 1, 4), HALT, drive(1, 1), HALT]
+    frame = timed_dual_upload_nibbles(a, b, mode=1, rules=((1, 0x100, 0, 0), None),
+                                      feedback=(0, 1))
+    await host.reset()
+    await host.start_frame(frame)
+    await ClockCycles(dut.clk, 16, rising=False)
+    assert int(dut.uio_oe.value) == int(dut.uio_out.value) == 0x40
+    assert await host.sample_rule() == 1
+    # Malformed selector, empty start mask, inverted bounds and truncated image.
+    invalid = [frame[:4] + [0xF] + frame[5:],
+               frame[:5] + [0]*4 + frame[9:],
+               frame[:13] + [1, 0, 0, 0, 0, 0] + frame[19:], frame[:-1]]
+    for payload in invalid:
+        await host.reset()
+        for nibble in payload:
+            await host.send(nibble)
+        await ClockCycles(dut.clk, 12, rising=False)
+        assert int(dut.uio_oe.value) == 0
+        assert await host.sample_rule() == 0
+    await host.reset()
+    await host.start([drive(1, 1, pin=7)])
+    await ClockCycles(dut.clk, 5, rising=False)
+    assert int(dut.uio_oe.value) == 0x80
+    assert await host.sample_rule() == 0
+
+
+@cocotb.test()
+async def test_h3_real_window_boundaries(dut):
+    host = LoaderHost(dut, clock_ps=16_666)
+    for gap in (59_999, 60_000, 60_001, 119_999, 120_000, 120_001):
+        await host.reset()
+        a = [0x01000000 | load_byte(0)]
+        b = []
+        left = gap
+        while left:
+            count = min(65_535, left)
+            b.append(wait_clocks(count))
+            left -= count
+        b.append(0x01000000 | load_byte(0))
+        await host.start_frame(timed_dual_upload_nibbles(
+            a, b, mode=1, rules=((1, 0x100, 60_000, 120_000), None)))
+        for _ in range(5):
+            if await host.sample_marker():
+                break
+            await FallingEdge(dut.clk)
+        else:
+            raise AssertionError("Missing start event")
+        # A marker is visible now. Skip to the exact stop event.
+        await ClockCycles(dut.clk, gap, rising=False)
+        assert await host.sample_marker(bank_b=True) == 1
+        await ClockCycles(dut.clk, 3, rising=False)
+        assert await host.sample_rule() == 0
+        await FallingEdge(dut.clk)
+        expect = 2 if gap < 60_000 else 3 if gap > 120_000 else 1
+        assert await host.sample_rule() == expect
+
+
+@cocotb.test()
+async def test_h3_reactive_spi_dht22_60mhz(dut):
+    loader = LoaderHost(dut, clock_ps=16_666)
+    inputs = 0
+    def drive_input(pin, level):
+        nonlocal inputs
+        inputs = (inputs & ~(1 << pin)) | (level << pin)
+        dut.uio_in.value = inputs
+    sensor = DhtHost(dut, loader=loader, pin=6, drive_input=lambda level: drive_input(6, level))
+    monitors = [cocotb.start_soon(sensor.watch(pin)) for pin in (dut.uio_oe, dut.uio_out)]
+    expected = b"\x35\xFF\xC2"
+    try:
+        for gap_us, reply, verdict in ((900, expected, 2), (1500, expected, 1),
+                                      (2100, expected, 3), (1500, b"\x35\xFF\xC3", 0),
+                                      (None, expected, 3)):
+            await loader.reset()
+            sensor.master(False)
+            frame, _, _ = spi_dht22_image(reactive=True)
+            await loader.start_frame(frame)
+            assert await run_spi_peripheral(
+                dut, 0, reply, half_bit=12, half_period_ps=200_000, continuous=True,
+                drive_miso=lambda bit: drive_input(MISO, bit)) == (b"\x96\x00\xA7", reply == expected)
+            if gap_us is None:
+                await Timer(2100, unit="us")
+                assert await loader.sample_rule(1) == 0
+            else:
+                await Timer(gap_us - 800, unit="us")
+                if verdict == 1:
+                    assert await sensor.read(800) == bytes.fromhex("0292807b8f")
+                    assert await loader.sample_rule(1) == 1
+                else:
+                    await sensor.reject(800)
+                    assert await loader.sample_rule(1) == 3
+            assert await loader.sample_rule() == verdict
+            dut._log.info("Reactive DHT gap %s us, SPI match %s, verdict %d",
+                          gap_us, reply == expected, verdict)
     finally:
         for monitor in monitors:
             monitor.cancel()

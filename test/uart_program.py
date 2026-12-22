@@ -275,6 +275,30 @@ def dual_upload_nibbles(program_a, program_b, *, mode, data_a=(), data_b=(),
     return [0, 0, 3, mode, *a[3:], *b[3:]]
 
 
+def timed_dual_upload_nibbles(program_a, program_b, *, rules, feedback=(0, 0), **options):
+    """Version 4: two (start, stop, minimum, maximum) rules, or None to disable."""
+    if len(rules) != 2 or len(feedback) != 2:
+        raise ValueError("Specify two timing rules and two lane feedback selectors")
+    config = []
+    for rule in rules:
+        if rule is None:
+            fields = (0, 0, 0, 0)
+        else:
+            start, stop, minimum, maximum = rule
+            if (any(type(value) is not int for value in rule) or
+                    not 0 < start <= 0xFFFF or not 0 < stop <= 0xFFFF or
+                    not 0 <= minimum <= maximum <= 0xFFFFFF):
+                raise ValueError("Invalid timing rule")
+            fields = rule
+        for value, width in zip(fields, (16, 16, 24, 24)):
+            config.extend((value >> shift) & 15 for shift in range(0, width, 4))
+    if any(type(s) is not int or s not in (0, 1, 2) or
+           (s and rules[s - 1] is None) for s in feedback):
+        raise ValueError("Feedback selector must be 0 or an enabled rule (1, 2)")
+    frame = dual_upload_nibbles(program_a, program_b, **options)
+    return [0, 0, 4, frame[3], feedback[0] | feedback[1] << 2, *config, *frame[4:]]
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description="Print a UART transmit or receive-and-echo frame.")
     mode = parser.add_mutually_exclusive_group(required=True)

@@ -29,6 +29,8 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--clock", type=int, choices=(20, 48, 60), default=20)
     parser.add_argument("--memory", choices=("flops", "sram"), default="flops")
+    parser.add_argument("--global-route", action="store_true",
+                        help="Measure the actual placement before inserting fixed-site ECO buffers")
     args = parser.parse_args()
     config_path = Path("src/config.json")
     config = json.loads(config_path.read_text())
@@ -88,6 +90,12 @@ def main():
             "PDN_VOFFSET": 6.15,
             "EXTEND_STRIPES_SRAM_ARRAY_EVERY_OTHER": True,
         })
+        if args.global_route:
+            # New dual-engine placements can occupy the provisional H2 sites.
+            # Measure SRAM drive, congestion and legal rows before fixing them.
+            del config["meta"]["substituting_steps"]["+OpenROAD.GlobalRouting"]
+            del config["INSERT_ECO_BUFFERS"]
+            del config["RSZ_DONT_TOUCH_RX"]
     config_path.write_text(json.dumps(config, indent=2) + "\n")
     info = Path("info.yaml")
     text, count = re.subn(r"(?m)^(  clock_hz:\s*)\d+", rf"\g<1>{args.clock * 1_000_000}", info.read_text())

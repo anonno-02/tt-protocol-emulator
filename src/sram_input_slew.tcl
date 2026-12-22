@@ -1,5 +1,7 @@
 # Called after Liberty, constraints, and extracted parasitics are loaded.
-if {[info exists ::env(STEP_ID)] && $::env(STEP_ID) eq "OpenROAD.STAPostPNR"} {
+if {[info exists ::env(STEP_ID)] &&
+    ($::env(STEP_ID) eq "OpenROAD.STAPostPNR" ||
+     [string match "OpenROAD.STAMidPNR*" $::env(STEP_ID)])} {
     puts "%OL_CREATE_REPORT sram-input-slew.rpt"
     puts "SRAM loader input slews (ns)"
     set pins {A_WEN A_MEN A_REN A_CLK}

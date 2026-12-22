@@ -14,6 +14,8 @@ module vicarius_loader (
     output reg  [8:0]  program_length_b,
     output reg  [1:0]  pin_mode,
     output reg         bank_b,
+    output reg  [159:0] rule_config,
+    output reg  [3:0] feedback_select,
     output reg         extended,
     output reg         run
 );
@@ -26,7 +28,10 @@ module vicarius_loader (
                      DATA_LENGTH_HIGH = 4'd6,
                      LOAD_DATA        = 4'd7,
                      VERSION          = 4'd8,
-                     DUAL_MODE        = 4'd9;
+                     DUAL_MODE        = 4'd9,
+                     FEEDBACK_SELECT  = 4'd10,
+                     RULE_CONFIG      = 4'd11,
+                     RULE_CHECK       = 4'd12;
 
     reg [3:0] state;
     reg req_meta, req_sync;
@@ -35,6 +40,8 @@ module vicarius_loader (
     reg [2:0] nibble_index;
     reg [27:0] word_shift;
     reg marked_words;
+    reg has_rules;
+    reg [5:0] config_nibble;
     reg [6:0] data_length;
 
     // The host holds the nibble until acknowledgment. The request synchronizer
@@ -42,6 +49,12 @@ module vicarius_loader (
     wire received = req_sync != ack;
     wire [7:0] requested_length = {sampled_data, length_low};
     wire [8:0] current_length = bank_b ? program_length_b : program_length;
+    wire rule_a_enabled = (|rule_config[15:0]) && (|rule_config[31:16]);
+    wire rule_b_enabled = (|rule_config[95:80]) && (|rule_config[111:96]);
+    wire rule_a_valid = rule_config[79:0] == 80'd0 ||
+                        (rule_a_enabled && rule_config[55:32] <= rule_config[79:56]);
+    wire rule_b_valid = rule_config[159:80] == 80'd0 ||
+                        (rule_b_enabled && rule_config[135:112] <= rule_config[159:136]);
     wire last_word_nibble = nibble_index == (marked_words ? 3'd7 : 3'd5);
     assign write_data = marked_words ? {sampled_data, word_shift} :
                         {8'd0, sampled_data, word_shift[27:8]};
@@ -69,12 +82,26 @@ module vicarius_loader (
             program_length_b <= 9'd0;
             pin_mode       <= 2'd0;
             bank_b         <= 1'b0;
+            has_rules      <= 1'b0;
+            config_nibble  <= 6'd0;
+            rule_config    <= 160'd0;
+            feedback_select <= 4'd0;
         end else begin
             req_meta <= req;
             req_sync <= req_meta;
             sampled_data <= data;
             run      <= 1'b0;
 
+            if (state == RULE_CHECK) begin
+                if (rule_a_valid && rule_b_valid &&
+                    (feedback_select[1:0] != 1 || rule_a_enabled) &&
+                    (feedback_select[1:0] != 2 || rule_b_enabled) &&
+                    (feedback_select[3:2] != 1 || rule_a_enabled) &&
+                    (feedback_select[3:2] != 2 || rule_b_enabled))
+                    state <= LENGTH_LOW;
+                else
+                    state <= LOCKED;
+            end
             if (received) begin
                 ack <= req_sync;
                 case (state)
@@ -103,9 +130,10 @@ module vicarius_loader (
                             extended <= 1'b1;
                             marked_words <= sampled_data == 4'd2;
                             state <= LENGTH_LOW;
-                        end else if (sampled_data == 4'd3) begin
+                        end else if (sampled_data == 4'd3 || sampled_data == 4'd4) begin
                             extended <= 1'b1;
                             marked_words <= 1'b1;
+                            has_rules <= sampled_data == 4'd4;
                             state <= DUAL_MODE;
                         end else begin
                             state <= LOCKED;
@@ -114,10 +142,26 @@ module vicarius_loader (
                     DUAL_MODE: begin
                         if (sampled_data == 4'd1 || sampled_data == 4'd2) begin
                             pin_mode <= sampled_data[1:0];
-                            state <= LENGTH_LOW;
+                            state <= has_rules ? FEEDBACK_SELECT : LENGTH_LOW;
                         end else begin
                             state <= LOCKED;
                         end
+                    end
+                    FEEDBACK_SELECT: begin
+                        if (sampled_data[1:0] != 2'd3 && sampled_data[3:2] != 2'd3) begin
+                            feedback_select <= sampled_data;
+                            config_nibble <= 6'd0;
+                            state <= RULE_CONFIG;
+                        end else begin
+                            state <= LOCKED;
+                        end
+                    end
+                    RULE_CONFIG: begin
+                        rule_config <= {sampled_data, rule_config[159:4]};
+                        if (config_nibble == 6'd39)
+                            state <= RULE_CHECK;
+                        else
+                            config_nibble <= config_nibble + 6'd1;
                     end
                     LOAD_WORDS: begin
                         if (last_word_nibble) begin

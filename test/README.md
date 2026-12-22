@@ -6,12 +6,12 @@
 
 | Check | Result |
 | --- | --- |
-| V1.0 H2 flip-flop RTL regression | 122/122 passed |
-| V1.0 H2 SRAM RTL regression | 122/122 passed |
+| V1.0 H3 flip-flop RTL regression | 126/126 passed |
+| V1.0 H3 SRAM RTL regression | 126/126 passed |
 | Assembler and host frame validation | 5/5 passed |
 | V1.0 study tests | 11/11 passed |
 | V0.5 frozen SRAM layout at 60 MHz | GDS and precheck passed; see [corner results](#framed-buffered-rtl-freeze-at-60-mhz) |
-| V1.0 H2 physical implementation | Pending |
+| V1.0 H3 global-route physical review | Pending |
 | [GitHub gate-level regression at `16634b5`](https://github.com/anonno-02/tt-protocol-emulator/actions/runs/50525945731/job/155907425882) | 87/87 passed |
 | Standalone JTAG clock sweep | Passed with each instruction memory |
 | Targeted Classic CAN transmission, reception, on-chip framing and active transactions | 10/10 passed with each instruction memory |
@@ -19,9 +19,50 @@
 | DHT11/DHT22 response, repeated transactions and boundaries | 5/5 passed with each instruction memory |
 | Physical bench | Pending |
 
+### V1.0 H3 verification
+
+Four additional cocotb cases verify the timing-rule implementation at a nominal 60 MHz. Both instruction-memory variants passed the full regression. It retains all 122 H2 test names, including the 114 V0.5 compatibility cases.
+
+| H3 test | Verified behavior |
+| --- | --- |
+| Timing rules against reference | Both rules, coincident start/stop tags, inclusive deadlines, overlap, rearming, reset and ten deterministic randomized event streams |
+| Feedback and invalid configuration | Exact four-cycle registered status, visibility on the following instruction edge, malformed rule rejection and legacy upload recovery |
+| Real window boundaries | Clock gaps of 59,999, 60,000, 60,001, 119,999, 120,000 and 120,001 for the 1–2 ms window |
+| Reactive SPI/DHT22 | Independent SPI reply and DHT host-poll drivers, pin-level response decoding and measured silence on rejected requests |
+
+The reactive example uses 23 words and 64 data bytes in engine A and 163 words and 52 data bytes in engine B. Rule 1 checks the SPI-to-poll interval. Rule 2 checks the sensor preamble against the qualified poll. Engine B reads the registered Rule 1 result before enabling its pin.
+
+| Host case | Rule 1 | DHT22 response |
+| --- | --- | --- |
+| Matching SPI reply, poll after 900 µs | Early | Silent |
+| Matching SPI reply, poll after 1,500 µs | Pass | Valid frame |
+| Matching SPI reply, poll after 2,100 µs | Timeout | Silent |
+| Mismatched SPI reply, poll after 1,500 µs | Idle | Silent |
+| Matching SPI reply, no poll | Timeout | Silent |
+
+For the passing case, the captured SRAM waveform shows 90,008 core clocks from SPI match to qualified poll and 1,796 clocks from poll to preamble. Both timing rules pass. The decoded DHT22 frame is `02 92 80 7B 8F`, with a 29.988 µs response delay, 79.997/80.080 µs preamble and bit highs of 26.066–70.097 µs.
+
+To generate the reactive upload, run `python test/dual_program.py --reactive`. Select the four H3 cases with `COCOTB_TEST_FILTER=test_h3_` using the local runner described below. Local FSTs are in `test/sim_build/v1-h3-regression/`, with `sram/h3/reactive_timeline.csv` and `sram/h3/reactive_timing.png` derived from the SRAM trace. The CSV and PNG are local generated evidence.
+
+The standalone Verilog counter test exercises the natural 16,777,215-clock limit, acceptance at that limit and expiry the next clock. Run from the repository root.
+
+```sh
+iverilog -g2012 -s timing_rule_max_tb -o rule-max.vvp src/timing_rule.v test/timing_rule_max_tb.v
+vvp rule-max.vvp
+```
+
+| H3 full local regression | Passed | Failed | Skipped | Summed test runtime |
+| --- | ---: | ---: | ---: | ---: |
+| Flip-flop memory | 126 | 0 | 0 | 2h 28m 46s |
+| SRAM memory | 126 | 0 | 0 | 2h 30m 22s |
+
+Elapsed time across both variants was 43m 30s using eight concurrent simulators. Each expected case appears exactly once per variant in the combined results. Five assembler/host-parser tests and eleven architecture study tests also passed.
+
+Hierarchical synthesis maps 214,419.18 µm² of standard cells, 2,144 sequential cells and two instruction SRAMs. The 60 MHz global-route timing and power review is pending. See the [H3 area study](../docs/v1-area-budget.md#h3-mapped-timing-monitor).
+
 ### V1.0 H2 verification
 
-The 122-test inventory retains all 118 H1 cases and adds four tests of the dual-engine implementation at a nominal 60 MHz. The version rejection tests now use unsupported version 4 because version 3 is implemented. Seven independent groups per memory variant ran with up to eight concurrent simulators. XML coverage was checked for every expected case.
+The 122-test inventory retains all 118 H1 cases and adds four tests of the dual-engine implementation at a nominal 60 MHz. At H2 the version rejection tests used unsupported version 4. H3 implements version 4 and updates those checks to reject version 5. Seven independent groups per memory variant ran with up to eight concurrent simulators. XML coverage was checked for every expected case.
 
 | H2 test | Verified behavior |
 | --- | --- |

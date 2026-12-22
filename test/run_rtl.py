@@ -14,7 +14,7 @@ def main(test_module="test"):
     test_dir = Path(__file__).resolve().parent
     src_dir = test_dir.parent / "src"
     build_dir = test_dir / "sim_build" / "rtl-runner"
-    sources = [src_dir / file for file in ("project.v", "loader.v", "engine.v", "burst.v")] + [test_dir / "tb.v"]
+    sources = [src_dir / file for file in ("project.v", "loader.v", "engine.v", "burst.v", "timing_rule.v")] + [test_dir / "tb.v"]
     defines = {}
     if args.sram_model_dir:
         build_dir = test_dir / "sim_build" / "rtl-sram"

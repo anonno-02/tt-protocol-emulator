@@ -75,6 +75,32 @@ Unassigned logical inputs read zero. Outputs from unassigned local pins cannot d
 
 Use `dual_upload_nibbles(program_a, program_b, mode=1, data_a=..., data_b=..., pins_a=..., pins_b=...)` from `uart_program.py`. Pin declarations are lane-local and checked against the chosen mode. The host parser validates both image lengths and delimiters. The board loader defaults version 3 to 60 MHz. Older images retain the 20 MHz default, with an explicit clock override available. The H2 format is for the V1.0 development revision.
 
+### V1.0 programmable timing rules (H3)
+
+Version 4 extends the dual-image frame. Each rule compares a pair of marked instruction events on the shared core-clock timeline.
+
+| Field | Nibbles |
+| --- | --- |
+| Prefix and pin mode | `0 0 4`, then mode `1` or `2` |
+| Feedback selectors | One nibble, bits 1–0 select the rule for A, bits 3–2 select for B |
+| Rule 1 and rule 2 | For each, start mask (4), stop mask (4), minimum clocks (6), maximum clocks (6) |
+| A and B images | Same counts, words, data and delimiters as version 3 |
+
+Each multi-nibble field is least significant nibble first. Rule masks cover the 16-bit concatenation of B's tags (high byte) and A's tags (low byte). Any set bit in the mask matches. A disabled rule has all four fields zero. An enabled rule has both masks nonzero and 0 ≤ minimum ≤ maximum ≤ 0xffffff. Each feedback selector is 0 for disabled, 1 for rule 1, or 2 for rule 2. The loader checks configuration and rejects invalid fields or selections before launch.
+
+| Status | Value |
+| --- | --- |
+| Idle or awaiting stop | `00` |
+| Pass, inclusive timing window | `01` |
+| Early stop | `10` |
+| Timeout at maximum plus one | `11` |
+
+A start and stop on the same commit edge measure zero clocks. The rule accepts one outstanding start, ignores subsequent starts until completion and sets a sticky overlap bit. A start at the expiry edge is also an overlap and is discarded. A new start clears the previous verdict. The 24-bit maximum is handled without wraparound. Results and overlap become visible four core clocks after the decision edge. A branch on the next edge sees the updated value.
+
+In split mode with feedback selected, the chosen two-bit status appears on local inputs 7–6, bypassing the external pin synchronizers for those reserved virtual inputs. The physical outputs remain governed by the allocation. At the H3 observation interface, `ui_in[6]` selects rule 1 or rule 2. `uo_out[6:5]` carries its status and `uo_out[7]` its sticky overlap. The marker nibble and loader ACK retain their H2 meanings.
+
+Use `timed_dual_upload_nibbles(..., rules=((start, stop, min, max), None), feedback=(0, 1), mode=1)` for one active rule observed by B. The two image arguments, data and pin declarations match version 3. Legacy and version 1–3 frames leave the rules disabled and preserve previous input behavior.
+
 ## Instruction set
 
 Instructions are 24 bits wide. Bit 23 is the most significant instruction bit. Branch destinations are zero-based addresses within each uploaded program. Unsupported encodings and out-of-range destinations stop execution.

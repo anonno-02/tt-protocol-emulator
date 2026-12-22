@@ -25,6 +25,14 @@ The version-3 image selects the 6+2 pin mode. At 60 MHz engine A waits 51,240 cl
 
 Use a voltage-compatible SPI responder and DHT host with a pull-up on the sensor bus when hardware is available. The H2 fixture is simulation-verified on the V1.0 development branch. A fabricated V0.5 device accepts single-engine images only. [Dual-image format](isa.md#v10-dual-images-h2)
 
+### V1.0 H3 timing-dependent sensor response
+
+```powershell
+python test/dual_program.py --reactive | Set-Content -Encoding ascii reactive.nibbles
+```
+
+Version 4 uses the same pins and payloads as the H2 fixture. SPI starts immediately at launch. A successful reply marks the start of rule 1. DHT qualification after the host releases its 800 µs start pulse marks the stop. A gap of 1–2 ms passes, and B sends the 40-bit response. Early, late or unmatched SPI transactions suppress the response. Rule 2 measures the 29–31 µs interval from qualification to sensor preamble, so suppressed responses produce a timeout. The fixture handles one qualified request per upload. [Rule semantics](isa.md#v10-programmable-timing-rules-h3)
+
 ## Generate an upload file
 
 Run the generators from the repository root with Python 3.11 or later. Stdout contains only the hex nibbles for the loader. The instruction count and available slots appear on stderr.

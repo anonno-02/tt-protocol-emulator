@@ -40,7 +40,12 @@ jobs:
           submodules: recursive
 
       - name: Configure hardening experiment
-        run: python3 .github/scripts/prepare-hardening.py --clock "$CLOCK_MHZ" --memory "$MEMORY"
+        env:
+          FLOW: ${{ github.event.inputs.flow || 'full' }}
+        run: |
+          extra=()
+          if [[ "$FLOW" == "global-route" ]]; then extra+=(--global-route); fi
+          python3 .github/scripts/prepare-hardening.py --clock "$CLOCK_MHZ" --memory "$MEMORY" "${extra[@]}"
 
       - name: Checkout Tiny Tapeout tools for diagnostics
         if: github.event.inputs.flow == 'global-route'
@@ -84,6 +89,7 @@ jobs:
             runs/diagnostic/resolved.json
             runs/diagnostic/**/runtime.txt
             runs/diagnostic/**/*congestion*
+            runs/diagnostic/**/tt_um_top_ggly_frvr.def
 
       - name: Build GDS
         if: github.event.inputs.flow != 'global-route'

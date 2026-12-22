@@ -39,7 +39,7 @@ def _save(register):
     return 0xC00008 | register
 
 
-def dht_response(payload, *, model="dht22"):
+def dht_response(payload, *, model="dht22", reactive=False):
     """Respond with four configurable bytes and their on-chip modulo-256 sum.
 
     The same firmware layout works for either sensor model. Only the start
@@ -120,6 +120,11 @@ def dht_response(payload, *, model="dht22"):
     target(timer_branch, "preamble")
     target(jump, "turnaround")
     label("preamble")
+    if reactive:
+        # Virtual input bits 7:6 reflect the selected rule. Only 01 passes.
+        target(branch_pin, "rejected", 7, 1)
+        target(branch_pin, "rejected", 6, 0)
+    label("preamble_drive")
     emit(pulse(1, 80), pulse(0, 80))
     initialize(INDEX)
 
@@ -146,17 +151,23 @@ def dht_response(payload, *, model="dht22"):
     emit(_load(SUM_LOW))
     send_bits("checksum_low", 4)
     emit(pulse(1, 50), pulse(0, 4))
-    target(jump, "arm")
+    if reactive:
+        label("rejected")
+        emit(0)  # One qualified transaction per reactive upload.
+    else:
+        target(jump, "arm")
 
     label("send_zero")
     emit(pulse(1, 50), pulse(0, 26), RETURN)
     label("send_one")
     emit(pulse(1, 50), pulse(0, 70), RETURN)
-    return program.assemble(), data
+    markers = {"respond": 1, "preamble_drive": 2} if reactive else None
+    return program.assemble(markers=markers), data
 
 
-def dht_sensor(*, model="dht22", humidity_tenths=550, temperature_tenths=250):
-    return dht_response(reading_bytes(model, humidity_tenths, temperature_tenths), model=model)
+def dht_sensor(*, model="dht22", humidity_tenths=550, temperature_tenths=250, reactive=False):
+    return dht_response(reading_bytes(model, humidity_tenths, temperature_tenths),
+                        model=model, reactive=reactive)
 
 
 if __name__ == "__main__":

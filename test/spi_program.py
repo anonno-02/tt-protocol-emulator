@@ -119,7 +119,7 @@ def spi_packet(tx, expected_rx, *, mode=0, core_mhz=20):
 
 
 def spi_burst_packet(tx, expected_rx, *, mode, core_mhz=60, bus_hz=SPI_HZ, start=0,
-                     lsb_first=False, start_delay_clocks=0):
+                     lsb_first=False, start_delay_clocks=0, mark_match=False):
     """Use the hardware shifter and compare the replies after releasing CS."""
     tx, expected_rx = bytes(tx), bytes(expected_rx)
     if mode not in range(4) or core_mhz not in (20, 60):
@@ -149,10 +149,11 @@ def spi_burst_packet(tx, expected_rx, *, mode, core_mhz=60, bus_hz=SPI_HZ, start
         program.target(branch_eq, f"reply_{index}", expected)
         program.target(jump, "mismatch")
         program.label(f"reply_{index}")
+    program.label("matched_reply")
     program.emit(drive(1, 1, MATCH), HALT)
     program.label("mismatch")
     program.emit(drive(0, 1, MATCH), HALT)
-    return program.assemble(), bytes(start) + tx
+    return program.assemble(markers={"matched_reply": 1} if mark_match else None), bytes(start) + tx
 
 
 def parse_packet(text):

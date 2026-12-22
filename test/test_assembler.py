@@ -3,7 +3,10 @@ import importlib.util
 from pathlib import Path
 
 from assembler import Assembler
-from uart_program import HALT, branch_byte, branch_eq, drive, jump, print_upload, upload_nibbles, dual_upload_nibbles
+from uart_program import (
+    HALT, branch_byte, branch_eq, drive, jump, print_upload, upload_nibbles,
+    dual_upload_nibbles, timed_dual_upload_nibbles,
+)
 
 
 def test_labels_resolve_forward_and_backward_without_using_slots():
@@ -109,3 +112,19 @@ def test_board_loader_frame_validation(tmp_path):
         dual_upload_nibbles(a, b, mode=1, pins_b=(2,))
     with pytest.raises(ValueError, match="Dual mode"):
         dual_upload_nibbles(a, b, mode=0)
+
+    timed = timed_dual_upload_nibbles(a, b, mode=1,
+                                     rules=((1, 0x100, 0, 0xFFFFFF), None),
+                                     feedback=(0, 1))
+    assert timed[:5] == [0, 0, 4, 1, 4]
+    upload.write_text(" ".join(f"{n:X}" for n in timed))
+    assert loader._read_frame(upload) == timed
+    for bad in (timed[:-1], timed[:4] + [8] + timed[5:],
+                timed[:5] + [0]*4 + timed[9:]):
+        upload.write_text(" ".join(f"{n:X}" for n in bad))
+        with pytest.raises(ValueError):
+            loader._read_frame(upload)
+    with pytest.raises(ValueError, match="timing rule"):
+        timed_dual_upload_nibbles(a, b, mode=1, rules=((1, 2, 2, 1), None))
+    with pytest.raises(ValueError, match="Feedback"):
+        timed_dual_upload_nibbles(a, b, mode=1, rules=(None, None), feedback=(0, 1))

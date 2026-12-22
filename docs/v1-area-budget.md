@@ -6,7 +6,7 @@
 
 For example, a controller reads a status byte over SPI. A millisecond later, it polls an emulated sensor. Vicarius could check the time between those transactions, deliberately leave the sensor silent on an early poll and record the events that explain the failure. An engineer could change the permitted delay and repeat the test without rewriting the protocol implementations.
 
-**Evidence boundary.** Only [Vicarius V0.5](https://github.com/anonno-02/tt-protocol-emulator/commit/9b23dc76a766402b2fec9d4a6ecaaf70ae0acacf) has physical implementation results. V1.0 H2 has dual-engine RTL, marked uploads and local simulation evidence. Timing monitors, trace capture and host VCD export remain planned. Timing closure requires a new physical build.
+**Evidence boundary.** Only [Vicarius V0.5](https://github.com/anonno-02/tt-protocol-emulator/commit/9b23dc76a766402b2fec9d4a6ecaaf70ae0acacf) has physical implementation results. V1.0 H3 implements dual-engine RTL, marked uploads and two timing rules. Trace capture and host VCD export remain planned. Timing closure requires a new physical build.
 
 ## Why change the design?
 
@@ -110,7 +110,7 @@ The [model tests](../tools/test_event_model.py) build the existing images and ch
 
 Keep the lower four outputs direct. The two upper pairs each need at most a two-way selection for output data and enable. Keep B's mapping fixed across split modes. Mask unassigned inputs and outputs. Reject incompatible pin declarations in the assembler. The 6 + 2 layout leaves A's optional SPI match pin 4 available. Use this layout for the first experiment.
 
-H2 implements [version 3 dual-image loading](isa.md#v10-dual-images-h2), with a locked mode and two independently loaded 32-bit images. The A delimiter arms A and transfers the shared loader to B. The final delimiter starts both on one clock. Future versions will carry timing rule masks, thresholds, feedback selection, recorder enables, triggers, divider and pre-trigger count. Legacy and version 1/2 images retain compatibility mode.
+H2 implements [version 3 dual-image loading](isa.md#v10-dual-images-h2), with a locked mode and two independently loaded 32-bit images. The A delimiter arms A and transfers the shared loader to B. The final delimiter starts both on one clock. H3 adds timing rule masks, thresholds and feedback selection in version 4. Future versions will carry recorder enables, triggers, divider and pre-trigger count. Legacy and version 1/2 images retain compatibility mode.
 
 ## Measured baseline
 
@@ -153,6 +153,12 @@ Using the same hierarchical Yosys mapping and slow Liberty library as V0.5, the 
 The H2 hierarchy has one shared loader, two engine instances and two burst units. Recursively counting every mapped instance gives 190,327.31 µm² of standard-cell area and 1,896 sequential cells. The two instruction macros occupy 98,977 µm² in total. The mapped cells are about 5,501 µm² smaller than two independently mapped H1 top modules. Applying the historical V0.5 mapping-to-route ratio of 1.47 gives a provisional routed cell estimate of 279,781 µm². The original dual-trace budget remains conservative for the unimplemented monitor and recorder logic.
 
 The H2 hardening preparation declares both SRAMs, with origins at (3.36, 3.78) and (677.76, 3.78) µm. Both use FS orientation and their horizontal separation is 15 Metal4 stripe pitches. The script specifies candidate translated ECO buffer sites and requests slew reports for 88 SRAM input pins. H3 must examine placement, stripe integrity, congestion and actual input drive before accepting these sites. No physical timing measurement is available for H2.
+
+### H3 mapped timing monitor
+
+The same hierarchical Yosys mapping gives 214,419.18 µm² of standard cells, 2,144 sequential cells and two SRAM macros. The H3 increment over H2 is 24,091.87 µm², about 12.7%. Each rule maps to 4,709.31 µm². The control and configuration growth is included in the shared loader measurement. Applying the historical factor of 1.47 gives a provisional routed standard-cell estimate of 315,196 µm². Keep the original dual-trace placement budget until actual physical results can replace these estimates.
+
+The prepared global-route diagnostic keeps both macro placements and the reference power-stripe extension but defers fixed-site ECO buffer insertion. It collects placement DEFs, timing reports and SRAM input slews. Inspect the actual legal rows and drive requirements before prescribing buffer sites for full hardening.
 
 Row use counts standard cells against the placement rows left after SRAM clearance. Core use includes the physical macro area. The [60% placement target](../src/config.json) is a planning reference. It does not establish that the layout routes or meets timing.
 

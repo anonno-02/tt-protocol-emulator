@@ -21,6 +21,7 @@ project:
     - "loader.v"
     - "engine.v"
     - "burst.v"
+    - "timing_rule.v"
 
 # The pinout of your project. Leave unused pins blank. DO NOT delete or add any pins.
 # This section is for the datasheet/website. Use descriptive names (e.g., RX, TX, MOSI, SCL, SEG_A, etc.).
@@ -41,9 +42,9 @@ pinout:
   uo[2]: "EVENT_D1"
   uo[3]: "EVENT_D2"
   uo[4]: "EVENT_D3"
-  uo[5]: ""
-  uo[6]: ""
-  uo[7]: ""
+  uo[5]: "RULE_STATUS0"
+  uo[6]: "RULE_STATUS1"
+  uo[7]: "RULE_OVERLAP"
 
   # Bidirectional pins
   uio[0]: "TX / SDA / MOSI"

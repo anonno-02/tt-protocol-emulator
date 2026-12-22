@@ -11,6 +11,8 @@ module vicarius_engine (
     input  wire        extended,
     input  wire        run,
     input  wire [7:0]  pin_in,
+    input  wire        feedback_enable,
+    input  wire [1:0]  feedback_status,
     output wire [7:0]  pin_out,
     output wire [7:0]  pin_oe,
     output reg  [7:0]  event_tags
@@ -23,7 +25,9 @@ module vicarius_engine (
     reg        running;
     reg [8:0]  pc;
     reg [15:0] clocks_left;
-    (* async_reg = "true" *) reg [7:0] pin_meta, pin_sync;
+    (* async_reg = "true" *) reg [7:0] pin_meta, pin_sync_physical;
+    wire [7:0] pin_sync = {feedback_enable ? feedback_status : pin_sync_physical[7:6],
+                           pin_sync_physical[5:0]};
     reg [7:0] pin_previous;
     reg [7:0] shift_byte;
     reg [2:0] bit_index;
@@ -145,11 +149,11 @@ module vicarius_engine (
     always @(posedge clk) begin
         if (!rst_n) begin
             pin_meta <= 8'd0;
-            pin_sync <= 8'd0;
+            pin_sync_physical <= 8'd0;
             pin_previous <= 8'd0;
         end else begin
             pin_meta <= pin_in;
-            pin_sync <= pin_meta;
+            pin_sync_physical <= pin_meta;
             pin_previous <= pin_sync;
         end
     end
