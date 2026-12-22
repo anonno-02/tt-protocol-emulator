@@ -2,7 +2,7 @@
 
 **Vicarius V0.5 is the frozen release baseline.** A burst instruction transfers bits while the instruction engine waits. The uploaded program selects responses and controls protocol state. [RTL freeze](../test/README.md#framed-buffered-rtl-freeze-at-60-mhz)
 
-**V1.0 H3 RTL verification is complete.** The two programmable timing rules provide four-clock registered feedback. A reactive SPI/DHT22 demo passes at 60 MHz. The full 126-test regression passed on both memory variants. The 60 MHz global-route physical gate remains open before H4 event recording. [H3 verification](../test/README.md#v10-h3-verification)
+**V1.0 H3 implementation and physical feasibility review are complete.** The two programmable timing rules provide four-clock registered feedback. A reactive SPI/DHT22 demo passes at 60 MHz. The full 126-test regression passed on both memory variants. The 60 MHz global route completed with positive nominal setup and hold slack and zero congestion overflow. Four SRAM slew violations have candidate repairs. H4 event recording is next, with all-corner closure still required at H7. [H3 verification](../test/README.md#v10-h3-verification)
 
 Follow the [V1.0 implementation and freeze plan](v1-plan.md) first. The [architecture study](v1-area-budget.md) targets two engines, two timing checks and four 256 × 32 SRAMs at 60 MHz on 8×4 tiles. Measure the core, each recorder alone and then both together. The event-only build is the first fallback. Only V0.5 has physical implementation results. Hold new protocol families until the hardware decision.
 

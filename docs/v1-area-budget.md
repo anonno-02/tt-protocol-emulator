@@ -158,7 +158,40 @@ The H2 hardening preparation declares both SRAMs, with origins at (3.36, 3.78) a
 
 The same hierarchical Yosys mapping gives 214,419.18 µm² of standard cells, 2,144 sequential cells and two SRAM macros. The H3 increment over H2 is 24,091.87 µm², about 12.7%. Each rule maps to 4,709.31 µm². The control and configuration growth is included in the shared loader measurement. Applying the historical factor of 1.47 gives a provisional routed standard-cell estimate of 315,196 µm². Keep the original dual-trace placement budget until actual physical results can replace these estimates.
 
-The prepared global-route diagnostic keeps both macro placements and the reference power-stripe extension but defers fixed-site ECO buffer insertion. It collects placement DEFs, timing reports and SRAM input slews. Inspect the actual legal rows and drive requirements before prescribing buffer sites for full hardening.
+#### H3 physical feasibility at 60 MHz
+
+The [global-route diagnostic](https://github.com/anonno-02/tt-protocol-emulator/actions/runs/51100265115) completed on commit `bf931fb` using LibreLane 3.1.0.dev4 and PDK `89d42ee6d2fd9b50b86a1aada6fee6673c3e6008`. The effective clock period was 16.666667 ns. It deliberately deferred the fixed-site ECO buffers.
+
+| Physical quantity | Measured |
+| --- | ---: |
+| Core area | 1,208,170 µm² |
+| Available legal row area from DEF | 1,093,865 µm² |
+| Standard-cell area after global route | 307,093 µm² |
+| Two instruction SRAMs | 98,977 µm² |
+| Standard-cell row occupancy | 28.1% |
+| Combined standard-cell and macro core utilization | 33.6% |
+| Final routing resource demand | 18.18% |
+| Final global routing overflow | 0 |
+| Setup slack, typical corner | +5.341 ns |
+| Hold slack, typical corner | +0.281 ns |
+| Setup and hold TNS, typical corner | 0 ns |
+
+The final MidPNR STA evaluated the typical corner. The fast and slow metrics in its cumulative state came from the pre-placement STA stage. Those earlier hold slacks were −0.428 ns and −0.656 ns respectively. Complete all-corner post-route STA remains part of H7.
+
+The four observed maximum-slew violations are on lane A's SRAM address inputs. The V0.5 data and write-enable target pins pass the nominal diagnostic. All 88 SRAM input slews were recorded. The largest lane B input slew is 0.471833 ns.
+
+| SRAM pin | Measured slew (ns) | Limit (ns) | Candidate buffer site (µm) |
+| --- | ---: | ---: | --- |
+| A_ADDR[3] | 0.501550 | 0.476000 | (208.80, 139.86) |
+| A_ADDR[5] | 0.492880 | 0.476000 | (215.04, 139.86) |
+| A_ADDR[6] | 0.542552 | 0.476000 | (190.08, 139.86) |
+| A_ADDR[7] | 0.492508 | 0.476000 | (191.04, 143.64) |
+
+The [full hardening configuration](../.github/scripts/prepare-hardening.py) now includes these four provisional lane A buffer sites. All 14 proposed sites fit legal, unoccupied rows without mutual overlap in the measured global-route and post-global-route resizer DEFs, using the matching PDK cell dimensions. The four additional buffers have yet to be physically tested. Recheck each site after adding the recorders.
+
+Both SRAMs retained their planned FS orientation and coordinates. The stripe extension assigned 19 VPWR and 19 VGND stripes to each macro. A geometric check against the matching macro LEF confirmed that the crossing stripes fit the correct supply columns, reach all three supply pin types, span the core height and have at least 2.34 µm separation between opposite net stripes. The flow reports 1,028,737 pre-extension power-grid violations from its original PDN check. Post-extension geometry supports the proposed placement. Electrical connectivity, IR drop, final routing and LVS still require the full flow. Typical STA also recorded 151 fanout violations and zero capacitance violations.
+
+The measured margin and zero global-routing overflow support moving to the event-only recorder feasibility checkpoint. The four SRAM slew repairs and all-corner signoff remain tracked. The local diagnostic archive and logs are in `test/sim_build/v1-h3-regression/`. No full GDS or precheck was part of this diagnostic.
 
 Row use counts standard cells against the placement rows left after SRAM clearance. Core use includes the physical macro area. The [60% placement target](../src/config.json) is a planning reference. It does not establish that the layout routes or meets timing.
 
@@ -230,7 +263,7 @@ Each engine region is charged half the shared allowance and 5,000 µm² for even
 
 The adverse case concentrates too much logic beside the trace banks. Move comparison and feedback registers closer to the engines and rebalance widths after placement. Redistribution alone cannot recover the global shortfall. Keep tag logic off the next-PC path. Check added fanout on actual outputs and enables, including the slow path to pin 2. Align any extra trace pipeline stages in both streams without changing protocol timing.
 
-The [SRAM power flow](../.github/scripts/prepare-hardening.py) extends full-height Metal4 stripes. Validate every macro's array and periphery rails, signal clearances, power connectivity, IR drop and LVS. The five V0.5 input buffer locations are specific to that macro position. Derive legal sites for `A_DIN[20:23]` and `A_WEN` on each new instance and inspect all SRAM pins. The V0.5 slow report also flags 74 clock-buffer fanout violations and 70.108 fF on `A_DOUT[10]` against 64 fF allowed. Address these explicitly before qualifying V1.0.
+The [SRAM power flow](../.github/scripts/prepare-hardening.py) extends full-height Metal4 stripes. Validate every macro's array and periphery rails, signal clearances, power connectivity, IR drop and LVS. The five V0.5 input buffer locations are specific to that macro position. Revalidate legal sites for the five original input buffer targets and the four H3 address inputs, then inspect all SRAM pins in each recorder configuration. The V0.5 slow report also flags 74 clock-buffer fanout violations and 70.108 fF on `A_DOUT[10]` against 64 fF allowed. Address these explicitly before qualifying V1.0.
 
 ## Decision gates for a future implementation
 

@@ -21,8 +21,17 @@ SRAM_INPUT_BUFFER_SITES = {
 }
 # Keep the second macro on the same Metal4 stripe phase and legal row grid.
 # The 674.4 um separation is 15 stripe pitches and 1,405 cell sites.
-# Both sets of ECO sites must be checked against the H3 placement.
+# Both sets fit the H3 global-route placement. Recheck after adding recorders.
 SRAM_X_OFFSETS = {"engine.imem": 0.0, "engine_b.imem": 674.4}
+# H3 nominal global-route STA identified these four address inputs on lane A.
+# Sites were checked against the matching PDK LEF and H3 placement DEF.
+# Later recorder placements and all-corner slew still require qualification.
+H3_ADDRESS_BUFFER_SITES = {
+    "A_ADDR[3]": [208.80, 139.86],
+    "A_ADDR[5]": [215.04, 139.86],
+    "A_ADDR[6]": [190.08, 139.86],
+    "A_ADDR[7]": [191.04, 143.64],
+}
 
 
 def main():
@@ -51,6 +60,10 @@ def main():
                  "placement": [round(site[0] + offset, 2), site[1]]}
                 for instance, offset in SRAM_X_OFFSETS.items()
                 for pin, site in SRAM_INPUT_BUFFER_SITES.items()
+            ] + [
+                {"target": f"engine.imem/{pin}", "buffer": "sg13cmos5l_buf_8",
+                 "placement": site}
+                for pin, site in H3_ADDRESS_BUFFER_SITES.items()
             ],
             "RUN_POST_GRT_RESIZER_TIMING": True,
             # Allow delay repair upstream of the buffer and keep its output as the macro's driver.

@@ -11,7 +11,7 @@
 | Assembler and host frame validation | 5/5 passed |
 | V1.0 study tests | 11/11 passed |
 | V0.5 frozen SRAM layout at 60 MHz | GDS and precheck passed; see [corner results](#framed-buffered-rtl-freeze-at-60-mhz) |
-| V1.0 H3 global-route physical review | Pending |
+| V1.0 H3 global-route physical review | Typical setup and hold pass; zero global-route overflow; four SRAM input slew violations identified. [Measured results](../docs/v1-area-budget.md#h3-physical-feasibility-at-60-mhz) |
 | [GitHub gate-level regression at `16634b5`](https://github.com/anonno-02/tt-protocol-emulator/actions/runs/50525945731/job/155907425882) | 87/87 passed |
 | Standalone JTAG clock sweep | Passed with each instruction memory |
 | Targeted Classic CAN transmission, reception, on-chip framing and active transactions | 10/10 passed with each instruction memory |
@@ -58,7 +58,7 @@ vvp rule-max.vvp
 
 Elapsed time across both variants was 43m 30s using eight concurrent simulators. Each expected case appears exactly once per variant in the combined results. Five assembler/host-parser tests and eleven architecture study tests also passed.
 
-Hierarchical synthesis maps 214,419.18 µm² of standard cells, 2,144 sequential cells and two instruction SRAMs. The 60 MHz global-route timing and power review is pending. See the [H3 area study](../docs/v1-area-budget.md#h3-mapped-timing-monitor).
+Hierarchical synthesis maps 214,419.18 µm² of standard cells, 2,144 sequential cells and two instruction SRAMs. The 60 MHz global-route diagnostic completed on `bf931fb` with +5.341 ns setup slack, +0.281 ns hold slack and four nominal SRAM slew violations. The review identifies provisional repair sites and confirms zero routing overflow. Final physical qualification remains pending. See the [H3 physical feasibility report](../docs/v1-area-budget.md#h3-physical-feasibility-at-60-mhz).
 
 ### V1.0 H2 verification
 

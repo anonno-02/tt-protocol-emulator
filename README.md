@@ -56,7 +56,7 @@ In Windows PowerShell, replace `> FILE` with `| Set-Content -Encoding ascii FILE
 
 | Check | Status |
 | --- | --- |
-| V1.0 H3 RTL and tools | **126/126** RTL tests passed with each instruction memory, including all 114 V0.5 compatibility tests and twelve V1.0 tests. **5/5** assembler and host-parser checks and 11/11 architecture study checks passed. The 60 MHz global-route review is pending. [H3 verification](test/README.md#v10-h3-verification) |
+| V1.0 H3 RTL and tools | **126/126** RTL tests passed with each instruction memory, including all 114 V0.5 compatibility tests and twelve V1.0 tests. **5/5** assembler and host-parser checks and 11/11 architecture study checks passed. The [60 MHz global-route diagnostic](docs/v1-area-budget.md#h3-physical-feasibility-at-60-mhz) completed with positive typical setup and hold margin, zero routing overflow and four SRAM input slew findings. [H3 verification](test/README.md#v10-h3-verification) |
 | V0.5 RTL freeze | Commit `9b23dc76` generated GDS and passed Tiny Tapeout precheck at 60 MHz. Setup, hold, and maximum slew passed at all three corners. [Corner results, remaining warnings and source hashes](test/README.md#framed-buffered-rtl-freeze-at-60-mhz) |
 | Gate-level simulation | All 87 tests at `16634b5` passed on the frozen SRAM netlist. The 27 newer JTAG, CAN, 1-Wire and DHT tests have local RTL results. [GitHub gate-level job](https://github.com/anonno-02/tt-protocol-emulator/actions/runs/50525945731/job/155907425882) |
 | Datasheet and layout viewer | GitHub Actions builds the PDF and deploys the layout viewer from a full `main` build. [Workflow details](test/README.md#layout-and-gate-level-checks) |
