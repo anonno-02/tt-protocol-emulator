@@ -329,6 +329,26 @@ def event_upload_nibbles(program_a, program_b=None, *, mode=0, enable=True,
     return [0, 0, 5, int(enable), mode, *config, *images]
 
 
+def waveform_upload_nibbles(program_a, program_b=None, *, divider=60, pre=128,
+                            event_mask=0, rule=0, rise=0, fall=0, manual=False,
+                            enable=True, **options):
+    """Version 6: independent waveform ring and configurable triggers."""
+    fields = ((divider, 1, 1024), (pre, 0, 255), (event_mask, 0, 65535),
+              (rise, 0, 255), (fall, 0, 255))
+    if any(type(v) is not int or not low <= v <= high for v, low, high in fields):
+        raise ValueError("Invalid waveform divider, history length or mask")
+    if type(rule) is not int or rule not in (0, 1, 2, 3, 5, 6, 7):
+        raise ValueError("Invalid waveform rule selector")
+    if type(manual) is not bool:
+        raise ValueError("Manual trigger enable must be Boolean")
+    frame = event_upload_nibbles(program_a, program_b, enable=enable, **options)
+    config = []
+    for value, nibbles in ((divider-1, 3), (pre, 2), (event_mask, 4),
+                           (rule, 1), (rise, 2), (fall, 2), (int(manual), 1)):
+        config.extend((value >> shift) & 15 for shift in range(0, 4*nibbles, 4))
+    return [0, 0, 6, frame[3], *config, *frame[4:]]
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description="Print a UART transmit or receive-and-echo frame.")
     mode = parser.add_mutually_exclusive_group(required=True)

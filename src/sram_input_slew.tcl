@@ -11,7 +11,7 @@ if {[info exists ::env(STEP_ID)] &&
     for {set bit 0} {$bit < 8} {incr bit} {
         lappend pins [format {A_ADDR[%d]} $bit]
     }
-    foreach instance {engine.imem engine_b.imem event_recorder.memory} {
+    foreach instance {engine.imem engine_b.imem event_recorder.memory waveform_recorder.memory} {
         if {[llength [get_cells -quiet $instance]] == 0} { continue }
         foreach pin $pins {
             set pin_name "$instance/$pin"

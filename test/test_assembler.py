@@ -7,7 +7,7 @@ from pathlib import Path
 from assembler import Assembler
 from uart_program import (
     HALT, branch_byte, branch_eq, drive, jump, print_upload, upload_nibbles,
-    dual_upload_nibbles, event_upload_nibbles, timed_dual_upload_nibbles,
+    dual_upload_nibbles, event_upload_nibbles, timed_dual_upload_nibbles, waveform_upload_nibbles,
 )
 
 
@@ -149,12 +149,14 @@ def test_board_loader_frame_validation(tmp_path):
         event_upload_nibbles(a, mode=1)
 
 
-def test_board_event_readback(tmp_path, monkeypatch):
+@pytest.mark.parametrize("format_id", (1, 2))
+def test_board_event_readback(tmp_path, monkeypatch, format_id):
     path = Path(__file__).resolve().parents[1] / "examples" / "demoboard_loader.py"
     spec = importlib.util.spec_from_file_location("demoboard_loader", path)
     loader = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(loader)
-    words = [0x00020101, 100, 0x00010001, 0x00200100]
+    words = ([0x00020101, 100, 0x00010001, 0x00200100] if format_id == 1 else
+             [0x00021702, 100, 91, 90, 0x20050100, 0x00010001, 0x10010100])
     nibbles = [(word >> shift) & 15 for word in words for shift in range(0, 32, 4)]
 
     class Board:
@@ -198,6 +200,37 @@ def test_board_event_readback(tmp_path, monkeypatch):
     monkeypatch.setattr(loader.time, "ticks_add", lambda a, b: a + b, raising=False)
     monkeypatch.setattr(loader.time, "ticks_diff", lambda a, b: a - b, raising=False)
     output = tmp_path / "events.hex"
-    assert loader.read_event_capture(output) == 2
+    if format_id == 1:
+        assert loader.read_event_capture(output) == 2
+        prefix = []
+    else:
+        loader.trigger_waveform()
+        assert loader.read_waveform_capture(output) == 2
+        prefix = [0xF]
     assert [int(word, 16) for word in output.read_text().split()] == words
-    assert board.commands == [0xB, 0xC] + [0xD] * 31 + [0xE]
+    assert board.commands == prefix + [0xB, 0xC] + [0xD] * (len(nibbles)-1) + [0xE]
+
+
+
+def test_waveform_frame_validation(tmp_path):
+    path = Path(__file__).resolve().parents[1] / "examples" / "demoboard_loader.py"
+    spec = importlib.util.spec_from_file_location("demoboard_loader", path)
+    loader = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(loader)
+    upload = tmp_path/"waveform.nibbles"
+    for mode in (0,1,2):
+        args = ([HALT], [HALT]) if mode else ([HALT],)
+        frame=waveform_upload_nibbles(*args,mode=mode,divider=1024,pre=255,
+                                      event_mask=0x1234,rule=7,rise=255,fall=128,manual=True)
+        assert frame[:4]==[0,0,6,1] and frame[19]==mode
+        upload.write_text(" ".join(f"{n:X}" for n in frame))
+        assert loader._read_frame(upload)==frame
+        for index, bad in ((3,2),(6,4),(13,4),(18,2),(19,3)):
+            wrong=list(frame);wrong[index]=bad
+            upload.write_text(" ".join(f"{n:X}" for n in wrong))
+            with pytest.raises(ValueError):
+                loader._read_frame(upload)
+    for kw in ({"divider":0},{"divider":1025},{"pre":256},{"event_mask":65536},
+               {"rule":4},{"rise":256},{"manual":1}):
+        with pytest.raises(ValueError):
+            waveform_upload_nibbles([HALT],**kw)

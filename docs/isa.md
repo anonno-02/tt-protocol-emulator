@@ -153,6 +153,65 @@ The response uses `uo_out[4:1]`. ACK remains on bit 0 and rule status and overla
 
 Reset invalidates the entire bank by clearing its count and flags. The host can reread a frozen bank from address zero. A new capture requires reset and another upload. Full without lost describes a complete interval through the end cycle. With lost set, offline replay is limited to the last retained record's source cycle. The [host decoder](../tools/event_capture.py) validates the header, exports timestamped CSV and replays timing windows.
 
+### V1.0 waveform capture (H5)
+
+The independent waveform-only build uses `VICARIUS_WAVEFORM_ONLY`. Version 6 loads either a single marked engine or two split engines, timing rules, and a waveform configuration. This build has three SRAMs and accepts versions 0–4 plus version 6. The event-only H4 candidate retains version 5.
+
+| Field | Nibbles | Encoding |
+| --- | ---: | --- |
+| Prefix | 3 | `0 0 6` |
+| Enable | 1 | 0 disabled, 1 enabled |
+| Divider | 3 | D−1, D in 1–1,024, upper two bits zero |
+| Pre-trigger history | 2 | P in 0–255 |
+| Event trigger | 4 | 16-bit marker mask, B high byte, A low byte |
+| Rule trigger | 1 | 0 disabled, 1/2/3 rule 1 pass/early/timeout, 5/6/7 rule 2 pass/early/timeout |
+| Rising input edge mask | 2 | Eight physical input pins |
+| Falling input edge mask | 2 | Eight physical input pins |
+| Manual trigger enable | 1 | 0 or 1 |
+| Pin mode | 1 | 0 (8+0), 1 (6+2), 2 (4+4) |
+| Timing rules and feedback | 41 | Version-4 selector and masks/thresholds |
+| Program images | Variable | One marked image body in 8+0, two in split modes |
+
+All multi-nibble fields are least significant first. The [assembler helper](../test/uart_program.py) is `waveform_upload_nibbles(..., divider=60, pre=64, event_mask=0x100)`. Trigger sources are ORed, with simultaneous causes retained. A rule trigger matches a transition to the selected registered outcome. A pin trigger observes the synchronized physical input, independent of virtual feedback. The first trigger is latched at core-clock resolution and subsequent triggers are ignored until reset and a new upload.
+
+Samples are taken at source cycles 0, D, 2D, and so on. Source cycle zero is launch. The recorder observes registered data on the following edge, aligned with the H4 event timestamp. Before the trigger the ring retains up to the most recent P scheduled samples. With P=0 it reserves all slots for the trigger and post-trigger samples. The trigger sample is the first scheduled sample at or after the trigger. Then the recorder saves exactly 255−P scheduled samples, unless stopped manually or by timestamp range exhaustion. An early trigger can retain fewer than P historical samples. The oldest address advances when pre-trigger history is replaced.
+
+| Sample bits | Meaning |
+| --- | --- |
+| 7–0 | Synchronized physical inputs |
+| 15–8 | Physical output latch values |
+| 23–16 | Physical output enables |
+| 25–24 | Rule 1 registered verdict |
+| 27–26 | Rule 2 registered verdict |
+| 28 | Trigger sample flag |
+| 31–29 | Reserved zero |
+
+The `B`, `C`, `D`, and `E` commands use the H4 stop/begin/next/exit handshake. `F` requests a manual trigger when enabled. A stop freezes the retained history without affecting the engines. A read before freeze returns zero. The host reads the five metadata words below followed by the valid sample count of chronological words, each least significant nibble first. An SRAM read may extend ACK until the requested nibble is ready.
+
+| Header word | Bits | Meaning |
+| --- | --- | --- |
+| 0 | 7–0 | Format identifier 2 |
+| 0 | 8 | Enabled |
+| 0 | 9 | Trigger latched |
+| 0 | 10 | Trigger sample retained |
+| 0 | 11 | Timestamp range exhausted |
+| 0 | 12 | Truncated pre/post interval (early trigger or incomplete post-trigger capture) |
+| 0 | 13 | Pre-trigger history replaced |
+| 0 | 14 | Full (256 samples) |
+| 0 | 15 | Reserved zero |
+| 0 | 24–16 | Valid sample count |
+| 0 | 31–25 | Reserved zero |
+| 1 | 31–0 | Last source cycle included in capture |
+| 2 | 31–0 | First trigger cycle, zero if untriggered |
+| 3 | 31–0 | First retained sample cycle, zero if no samples |
+| 4 | 7–0 | Oldest physical SRAM address |
+| 4 | 15–8 | Configured P |
+| 4 | 25–16 | D−1 |
+| 4 | 29–26 | Cause bits: event, rule, pin edge, manual (low to high) |
+| 4 | 31–30 | Reserved zero |
+
+Reset clears validity, metadata and the read session. No SRAM clear is required. The [VCD decoder](../tools/waveform_capture.py) validates metadata and reconstructs each absolute sample timestamp with integer rounding. It also exports the exact trigger edge between samples and the separate trigger-sample flag.
+
 ## Instruction set
 
 Instructions are 24 bits wide. Bit 23 is the most significant instruction bit. Branch destinations are zero-based addresses within each uploaded program. Unsupported encodings and out-of-range destinations stop execution.

@@ -25,7 +25,8 @@ module tt_um_top_ggly_frvr (
     wire bank_b;
     wire event_enable, trace_cmd_valid, trace_cmd_ready, trace_read_mode;
     wire [3:0] trace_cmd, trace_reply;
-    wire event_active;
+    wire event_active, waveform_enable;
+    wire [59:0] waveform_config;
     wire [159:0] rule_config;
     wire [3:0] feedback_select;
     wire [1:0] rule_status_a, rule_status_b;
@@ -60,6 +61,7 @@ module tt_um_top_ggly_frvr (
         .rule_config(rule_config),
         .feedback_select(feedback_select),
         .event_enable(event_enable),
+        .waveform_enable(waveform_enable), .waveform_config(waveform_config),
         .trace_cmd_valid(trace_cmd_valid), .trace_cmd(trace_cmd),
         .trace_cmd_ready(trace_cmd_ready),
         .extended(extended),
@@ -119,7 +121,6 @@ module tt_um_top_ggly_frvr (
         .status(rule_status_b), .overlap(rule_overlap_b)
     );
 
-`ifndef VICARIUS_NO_EVENT_RECORDER
     // Source-cycle epoch: launch is cycle zero. At edge E+1 the recorder
     // sees the registered markers emitted at E and the corresponding cycle.
     reg [31:0] trace_cycle;
@@ -129,17 +130,39 @@ module tt_um_top_ggly_frvr (
         else if (event_active && !(&trace_cycle))
             trace_cycle <= trace_cycle + 32'd1;
     end
+`ifdef VICARIUS_WAVEFORM_ONLY
+    // Independent physical-input synchronizer, before virtual input substitution.
+    (* async_reg = "true" *) reg [7:0] trace_meta, trace_sync;
+    always @(posedge clk) begin
+        if (!rst_n) begin
+            trace_meta <= 0;
+            trace_sync <= 0;
+        end else begin
+            trace_meta <= uio_in;
+            trace_sync <= trace_meta;
+        end
+    end
+    vicarius_waveform_recorder waveform_recorder (
+        .clk(clk), .rst_n(rst_n), .run(run), .enable(waveform_enable),
+        .cycle(trace_cycle), .config_bits(waveform_config),
+        .tags({event_tags_b, event_tags}), .pins_in(trace_sync),
+        .pins_out(uio_out), .pins_oe(uio_oe),
+        .rule_status({rule_status_b, rule_status_a}),
+        .cmd_valid(trace_cmd_valid), .cmd(trace_cmd), .cmd_ready(trace_cmd_ready),
+        .read_mode(trace_read_mode), .reply(trace_reply), .active(event_active)
+    );
+`elsif VICARIUS_NO_EVENT_RECORDER
+    assign trace_cmd_ready = 1'b1;
+    assign trace_read_mode = 1'b0;
+    assign trace_reply = 4'd0;
+    assign event_active = 1'b0;
+`else
     vicarius_event_recorder event_recorder (
         .clk(clk), .rst_n(rst_n), .run(run), .enable(event_enable),
         .cycle(trace_cycle), .tags({event_tags_b, event_tags}),
         .cmd_valid(trace_cmd_valid), .cmd(trace_cmd), .cmd_ready(trace_cmd_ready),
         .read_mode(trace_read_mode), .reply(trace_reply), .active(event_active)
     );
-`else
-    assign trace_cmd_ready = 1'b1;
-    assign trace_read_mode = 1'b0;
-    assign trace_reply = 4'd0;
-    assign event_active = 1'b0;
 `endif
 
     // Lane B's local pins 0/1 map to physical 6/7 in both split modes.
@@ -156,9 +179,9 @@ module tt_um_top_ggly_frvr (
                                           {rule_overlap_a, rule_status_a};
     assign uo_out = {selected_rule, trace_read_mode ? trace_reply :
                      (ui_in[5] ? selected_tags[7:4] : selected_tags[3:0]), ack};
-    wire _unused = &{1'b0, ena, ui_in[7], out_b[7:4], oe_b[7:4]
+    wire _unused = &{1'b0, ena, ui_in[7], out_b[7:4], oe_b[7:4], waveform_enable, waveform_config, event_enable
 `ifdef VICARIUS_NO_EVENT_RECORDER
-                    , event_enable, trace_cmd_valid, trace_cmd, event_active
+                    , trace_cmd_valid, trace_cmd, event_active
 `endif
                     };
 

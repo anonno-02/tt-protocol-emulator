@@ -61,6 +61,35 @@ python tools/event_capture.py events.hex --csv events.csv --rule 0x1 0x100 60000
 
 The decoder reports full, lost and timestamp-range flags. A lost record bounds replay to the retained prefix. The board routine awaits physical verification. The cocotb fixture verifies the same nibble readback, passing and early-request cases, including the suppressed preamble timeout. See the [event capture format](isa.md#v10-event-capture-h4).
 
+### V1.0 H5 triggered waveform
+
+Generate the waveform-only version of the reactive SPI/DHT22 demonstration.
+
+```powershell
+python test/dual_program.py --reactive --record-waveform | Set-Content -Encoding ascii reactive_waveform.nibbles
+```
+
+This version-6 upload triggers on the DHT qualification marker and selects a divider of 60 with 64 pre-trigger samples. At 60 MHz it records one digital sample per microsecond. The retained window contains up to 64 µs before the scheduled trigger sample and 191 µs after it. The SPI transaction and DHT host wiring match H3.
+
+On a compatible future waveform-only V1.0 board, copy the upload and `examples/demoboard_loader.py` to the board. Load the program, perform the SPI exchange and host request, then read the stored waveform.
+
+```python
+from demoboard_loader import load_vicarius, read_waveform_capture
+load_vicarius("reactive_waveform.nibbles")
+# Perform the SPI exchange and DHT request.
+read_waveform_capture("waveform.hex")
+```
+
+For a custom upload with manual trigger enabled, the board helper `trigger_waveform()` sends command F. A capture read freezes the recorder if it is still active.
+
+Copy `waveform.hex` to the computer, then generate a VCD.
+
+```powershell
+python tools/waveform_capture.py waveform.hex --vcd waveform.vcd
+```
+
+Open the VCD in GTKWave or another VCD viewer. Inputs, output latches, enables, both rule verdicts, the actual trigger and the sampled trigger flag are separate signals. A low DHT output-enable bit indicates a released pin. The early-request capture shows a silent sensor and rule 2 timeout. The accepted capture contains the low and released portions of the sensor preamble. Both examples are simulation-verified. Board use awaits physical validation.
+
 ## Generate an upload file
 
 Run the generators from the repository root with Python 3.11 or later. Stdout contains only the hex nibbles for the loader. The instruction count and available slots appear on stderr.

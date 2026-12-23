@@ -2,7 +2,7 @@
 
 **Vicarius V0.5 is the frozen release baseline.** A burst instruction transfers bits while the instruction engine waits. The uploaded program selects responses and controls protocol state. [RTL freeze](../test/README.md#framed-buffered-rtl-freeze-at-60-mhz)
 
-**V1.0 H4 is complete.** The event-only candidate adds a third SRAM to capture 256 merged, timestamped event records with full, lost and range flags. The host reads and replays the reactive SPI/DHT22 experiment. All 131 RTL tests passed on both memory variants. H5 waveform-only development is next. H3 physical feasibility and the four provisional SRAM slew repairs remain the physical reference. Final all-corner closure is required at H7. [H4 verification](../test/README.md#v10-h4-verification)
+**V1.0 H5 is complete.** The waveform-only candidate captures triggered physical inputs, outputs, enables and rule verdicts in a 256-sample SRAM, with configurable history and divider. The reactive SPI/DHT22 waveform exports to VCD. All 136 tests passed per memory variant across the independent recorder builds. Both candidates are preserved. H6 combines the recorders and checks four-macro feasibility. H3 remains the physical baseline and all-corner closure is required at H7. [H5 verification](../test/README.md#v10-h5-verification)
 
 Follow the [V1.0 implementation and freeze plan](v1-plan.md) first. The [architecture study](v1-area-budget.md) targets two engines, two timing checks and four 256 × 32 SRAMs at 60 MHz on 8×4 tiles. Measure the core, each recorder alone and then both together. The event-only build is the first fallback. V0.5 has passing full GDS and precheck. H3 has preliminary global-route physical results. Hold new protocol families until the hardware decision.
 

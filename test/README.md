@@ -6,10 +6,10 @@
 
 | Check | Result |
 | --- | --- |
-| V1.0 H4 flip-flop RTL regression | 131/131 passed |
-| V1.0 H4 SRAM RTL regression | 131/131 passed |
-| Assembler and host frame validation | 6/6 passed |
-| V1.0 study and event decoder tests | 14/14 passed |
+| V1.0 H5 flip-flop RTL regression | 136/136 passed across both recorder configurations |
+| V1.0 H5 SRAM RTL regression | 136/136 passed across both recorder configurations |
+| Assembler and host frame validation | 8/8 passed |
+| V1.0 study and trace decoder tests | 16/16 passed |
 | V0.5 frozen SRAM layout at 60 MHz | GDS and precheck passed; see [corner results](#framed-buffered-rtl-freeze-at-60-mhz) |
 | V1.0 H3 global-route physical review | Typical setup and hold pass; zero global-route overflow; four SRAM input slew violations identified. [Measured results](../docs/v1-area-budget.md#h3-physical-feasibility-at-60-mhz) |
 | [GitHub gate-level regression at `16634b5`](https://github.com/anonno-02/tt-protocol-emulator/actions/runs/50525945731/job/155907425882) | 87/87 passed |
@@ -18,6 +18,62 @@
 | 1-Wire DS18B20 discovery and function commands | 6/6 passed with each instruction memory |
 | DHT11/DHT22 response, repeated transactions and boundaries | 5/5 passed with each instruction memory |
 | Physical bench | Pending |
+
+### V1.0 H5 verification
+
+The independent waveform-only build selects `VICARIUS_WAVEFORM_ONLY`. Its five pin-level cases at a nominal 60 MHz verify the [version-6 capture format](../docs/isa.md#v10-waveform-capture-h5) using the external loader handshake.
+
+| H5 test | Verified behavior |
+| --- | --- |
+| Dividers and physical pin samples | Dividers 1, 6, 60, 600 and 1,024; prehistory 0, 128 and 255; wrapped and early-trigger captures; independent comparison of every retained input/output/OE sample in split allocations |
+| Pin, rule and simultaneous triggers | Rising/falling synchronized pin edges, event and rule triggers on the same edge, both rule banks, timeout without a stop marker |
+| Manual stop, trigger and retrigger | Untriggered frozen history, manual trigger, discarded retrigger, full post-trigger budget, stable reread and continued pin activity |
+| Pending stop, disabled and invalid frames | Stop between trigger and first sample, disabled capture, invalid configuration, incomplete upload and reset during readback |
+| Reactive waveform | SPI/DHT22 pin-level accepted and early-request cases, trigger alignment, preamble output-enable timing, rule status and VCD export |
+
+All 126 original and H1–H3 compatibility cases and five H5 cases passed on the waveform-only build. The five H4-specific cases passed independently on the event-only configuration. The complete inventory has 136 unique tests per memory model.
+
+| H5 full regression | Waveform-only | Event-only | Total passed | Failed | Skipped |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Flip-flop memory | 131 | 5 | 136 | 0 | 0 |
+| SRAM memory | 131 | 5 | 136 | 0 | 0 |
+
+Elapsed wall time was 19m 43s across both variants. XML coverage was checked for every expected test with zero missing or duplicate cases. The initial targeted flip-flop case used an invalid SET_PINS test operand; correcting the fixture resolved it, and the final regression passed. Eight assembler/host tests, including mocked waveform trigger/readback, and sixteen architecture/decoder checks passed.
+
+The table below shows exact results for the divider sweep, with `P` the requested prehistory and the trigger expressed in source core cycles.
+
+| D | P | Trigger cycle | First sample | Last sample | Valid samples |
+| ---: | ---: | ---: | ---: | ---: | ---: |
+| 1 | 0 | 19 | 19 | 274 | 256 |
+| 1 | 255 | 301 | 46 | 301 | 256 |
+| 6 | 128 | 904 | 138 | 1,668 | 256 |
+| 60 | 128 | 181 | 0 | 7,860 | 132 |
+| 600 | 255 | 2,401 | 0 | 3,000 | 6 |
+| 1,024 | 255 | 4,097 | 0 | 5,120 | 6 |
+
+The standalone range test drives the recorder at source cycles `FFFFFFFE` and `FFFFFFFF`. Both memory variants preserve the final samples, freeze and return the timestamp range flag.
+
+```sh
+iverilog -g2012 -s waveform_recorder_range_tb -o range.vvp src/waveform_recorder.v test/waveform_recorder_range_tb.v
+vvp range.vvp
+```
+
+Include the SRAM behavioral models and `-D VICARIUS_INSTRUCTION_SRAM -D FUNCTIONAL -D SIM` for the SRAM version.
+
+#### Recorded waveform experiment
+
+The reactive upload uses D=60 and P=64. The exact trigger cycle for the early poll is 54,600 and the accepted poll 90,601, agreeing with H4's event logs. Both captures contain 256 samples. The accepted DHT22 low preamble starts about 30 µs after qualification and lasts about 80 µs. The early case never enables the DHT output and rule 2 records a timeout. The capture follows the source timeline even when the trigger falls between scheduled samples.
+
+| Case | First sample | Trigger | Last sample | Rule 1 | Rule 2 |
+| --- | ---: | ---: | ---: | --- | --- |
+| Early | 50,760 | 54,600 | 66,060 | Early | Timeout |
+| Accepted | 86,820 | 90,601 | 102,120 | Pass | Pass |
+
+Generate the demo with `python test/dual_program.py --reactive --record-waveform`. From the repository root run `python test/run_rtl.py --waveform-only` for H5 tests, or add `--sram-model-dir test/sim_build` for the SRAM models if available there. Use `--waveform-only --compatibility` to run H1–H3 and the original protocol suite on the waveform-only hardware. The normal runner without the waveform switch retains the event-only H4 tests.
+
+Local evidence under `test/sim_build/v1-h5-regression/sram/h5/` includes the chronological raw captures `waveform_ring.hex`, `waveform_pass.hex` and `waveform_early.hex` and their exported VCD files. Run `python tools/waveform_capture.py waveform_pass.hex --vcd waveform_pass.vcd` after copying a capture. The VCD export was reproduced byte-for-byte from the actual SRAM readback.
+
+The [measured area](../docs/v1-area-budget.md#h5-mapped-waveform-only-candidate) is 245,891.19 µm² mapped standard cells, including a 21,821.30 µm² waveform controller, and three SRAM macros. Full physical qualification remains pending.
 
 ### V1.0 H4 verification
 

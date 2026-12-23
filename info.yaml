@@ -23,6 +23,7 @@ project:
     - "burst.v"
     - "timing_rule.v"
     - "event_recorder.v"
+    - "waveform_recorder.v"
 
 # The pinout of your project. Leave unused pins blank. DO NOT delete or add any pins.
 # This section is for the datasheet/website. Use descriptive names (e.g., RX, TX, MOSI, SCL, SEG_A, etc.).

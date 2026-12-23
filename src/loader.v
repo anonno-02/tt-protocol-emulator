@@ -17,6 +17,8 @@ module vicarius_loader (
     output reg  [159:0] rule_config,
     output reg  [3:0] feedback_select,
     output reg         event_enable,
+    output reg         waveform_enable,
+    output reg  [59:0] waveform_config,
     output wire        trace_cmd_valid,
     output wire [3:0]  trace_cmd,
     input  wire        trace_cmd_ready,
@@ -36,7 +38,9 @@ module vicarius_loader (
                      FEEDBACK_SELECT  = 4'd10,
                      RULE_CONFIG      = 4'd11,
                      RULE_CHECK       = 4'd12,
-                     TRACE_CONFIG     = 4'd13;
+                     TRACE_CONFIG     = 4'd13,
+                     WAVE_CONFIG      = 4'd14,
+                     WAVE_CHECK       = 4'd15;
 
     reg [3:0] state;
     reg req_meta, req_sync;
@@ -94,6 +98,8 @@ module vicarius_loader (
             has_trace      <= 1'b0;
             launched       <= 1'b0;
             event_enable   <= 1'b0;
+            waveform_enable <= 1'b0;
+            waveform_config <= 60'd0;
             config_nibble  <= 6'd0;
             rule_config    <= 160'd0;
             feedback_select <= 4'd0;
@@ -103,6 +109,13 @@ module vicarius_loader (
             sampled_data <= data;
             run      <= 1'b0;
 
+            if (state == WAVE_CHECK) begin
+                if (waveform_config[11:10] == 0 && !waveform_config[39] &&
+                    waveform_config[38:36] != 3'd4 && waveform_config[59:57] == 0)
+                    state <= DUAL_MODE;
+                else
+                    state <= LOCKED;
+            end
             if (state == RULE_CHECK) begin
                 if (rule_a_valid && rule_b_valid &&
                     (feedback_select[1:0] != 1 || rule_a_enabled) &&
@@ -141,18 +154,30 @@ module vicarius_loader (
                             extended <= 1'b1;
                             marked_words <= sampled_data == 4'd2;
                             state <= LENGTH_LOW;
-                        end else if (sampled_data == 4'd3 || sampled_data == 4'd4 || sampled_data == 4'd5) begin
+                        end else if (sampled_data == 4'd3 || sampled_data == 4'd4 ||
+`ifdef VICARIUS_WAVEFORM_ONLY
+                                     sampled_data == 4'd6) begin
+`else
+                                     sampled_data == 4'd5) begin
+`endif
                             extended <= 1'b1;
                             marked_words <= 1'b1;
                             has_rules <= sampled_data != 4'd3;
-                            has_trace <= sampled_data == 4'd5;
-                            state <= sampled_data == 4'd5 ? TRACE_CONFIG : DUAL_MODE;
+                            has_trace <= sampled_data >= 4'd5;
+                            state <= sampled_data >= 4'd5 ? TRACE_CONFIG : DUAL_MODE;
                         end else begin
                             state <= LOCKED;
                         end
                     end
                     TRACE_CONFIG: begin
-`ifdef VICARIUS_NO_EVENT_RECORDER
+`ifdef VICARIUS_WAVEFORM_ONLY
+                        if (sampled_data <= 4'd1) begin
+                            waveform_enable <= sampled_data[0];
+                            config_nibble <= 0;
+                            state <= WAVE_CONFIG;
+                        end else
+                            state <= LOCKED;
+`elsif VICARIUS_NO_EVENT_RECORDER
                         state <= LOCKED;
 `else
                         if (sampled_data <= 4'd1) begin
@@ -161,6 +186,13 @@ module vicarius_loader (
                         end else
                             state <= LOCKED;
 `endif
+                    end
+                    WAVE_CONFIG: begin
+                        waveform_config <= {sampled_data, waveform_config[59:4]};
+                        if (config_nibble == 6'd14)
+                            state <= WAVE_CHECK;
+                        else
+                            config_nibble <= config_nibble + 6'd1;
                     end
                     DUAL_MODE: begin
                         if (sampled_data == 4'd1 || sampled_data == 4'd2 ||

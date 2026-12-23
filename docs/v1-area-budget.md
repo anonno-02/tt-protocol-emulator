@@ -6,7 +6,7 @@
 
 For example, a controller reads a status byte over SPI. A millisecond later, it polls an emulated sensor. Vicarius could check the time between those transactions, deliberately leave the sensor silent on an early poll and record the events that explain the failure. An engineer could change the permitted delay and repeat the test without rewriting the protocol implementations.
 
-**Evidence boundary.** [Vicarius V0.5](https://github.com/anonno-02/tt-protocol-emulator/commit/9b23dc76a766402b2fec9d4a6ecaaf70ae0acacf) has passed the full physical flow. V1.0 H3 has preliminary global-route results. H4 implements an event recorder and host readback on top of the two timing rules. Waveform capture and VCD export remain planned. H4 timing closure and the third macro placement require a physical build.
+**Evidence boundary.** [Vicarius V0.5](https://github.com/anonno-02/tt-protocol-emulator/commit/9b23dc76a766402b2fec9d4a6ecaaf70ae0acacf) has passed the full physical flow. V1.0 H3 has preliminary global-route results. H4 implements event recording and host readback. H5 implements triggered waveform capture and VCD export in an independent three-SRAM build. The combined recorder and its physical qualification remain planned.
 
 ## Why change the design?
 
@@ -215,6 +215,23 @@ yosys -p "read_verilog -D VICARIUS_INSTRUCTION_SRAM src/project.v src/loader.v s
 ```
 
 H3 provides the preliminary physical baseline, and the final V1.0 target still requires H7 signoff.
+
+### H5 mapped waveform-only candidate
+
+The H5 independent build selects `VICARIUS_WAVEFORM_ONLY`. It replaces the event recorder with one 256 × 32 waveform SRAM and the associated trigger, divider, history, metadata and readout logic. The H4 event-only tag remains available independently.
+
+| Hierarchical mapping, slow CMOS5L library | H3 | H4 event-only | H5 waveform-only |
+| --- | ---: | ---: | ---: |
+| Standard-cell area (µm²) | 214,419.18 | 228,716.16 | 245,891.19 |
+| Sequential cells | 2,144 | 2,294 | 2,474 |
+| SRAM macros | 2 | 3 | 3 |
+| Macro footprint (µm²) | 98,977 | 148,465.5 | 148,465.5 |
+
+The waveform recorder module maps to 21,821.30 µm² and 215 sequential cells. The full waveform-only increment over H3 is 31,472.02 µm² (14.68%) and 330 sequential cells, including loader configuration, the physical input synchronizer and shared epoch. Using the H3 global-route baseline and 1.47 growth factor for the increment estimates 353,357 µm² of routed cells and 34.4% row occupancy after reserving the third macro. An additive estimate for both controllers before sharing readout is approximately 260,188 µm² mapped cells and 197,954 µm² of SRAM footprint. Applying the same routing allowance gives about 38.9% row occupancy with four macros. Measure the combined design in H6 before relying on that estimate.
+
+The prepared hardware build uses `python .github/scripts/prepare-hardening.py --clock 60 --memory sram --waveform-only` in a disposable checkout. The waveform SRAM occupies the third provisional origin (1217.28, 3.78) µm FS. Configuration checks confirm three macro instances, three power connections and 132 distinct SRAM input slew targets. Physical placement, routing, input slew and all-corner setup/hold still require a build. No H5 remote build was launched.
+
+The same synthesis procedure as H4 uses the additional `-D VICARIUS_WAVEFORM_ONLY` define and `src/waveform_recorder.v` source. Local mapped hierarchy and area summary are in `test/sim_build/v1-h5-synth/`.
 
 Row use counts standard cells against the placement rows left after SRAM clearance. Core use includes the physical macro area. The [60% placement target](../src/config.json) is a planning reference. It does not establish that the layout routes or meets timing.
 

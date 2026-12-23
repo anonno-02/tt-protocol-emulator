@@ -42,11 +42,15 @@ def main():
                         help="Measure the actual placement before inserting fixed-site ECO buffers")
     parser.add_argument("--without-event", action="store_true",
                         help="Exclude the event recorder for an independent hardware study")
+    parser.add_argument("--waveform-only", action="store_true",
+                        help="Build the H5 waveform-only candidate")
     args = parser.parse_args()
     config_path = Path("src/config.json")
     config = json.loads(config_path.read_text())
     config["CLOCK_PERIOD"] = 1000 / args.clock
     defines = ["VICARIUS_NO_EVENT_RECORDER"] if args.without_event else []
+    if args.waveform_only:
+        defines.append("VICARIUS_WAVEFORM_ONLY")
     if defines:
         config["VERILOG_DEFINES"] = defines
 
@@ -57,7 +61,9 @@ def main():
         positions = {instance: [round(3.36 + offset, 2), 3.78]
                      for instance, offset in SRAM_X_OFFSETS.items()}
         # 27 stripe pitches from lane A, on the same legal row/site grid.
-        if not args.without_event:
+        if args.waveform_only:
+            positions["waveform_recorder.memory"] = [1217.28, 3.78]
+        elif not args.without_event:
             positions["event_recorder.memory"] = [1217.28, 3.78]
         config.update({
             "VERILOG_DEFINES": ["VICARIUS_INSTRUCTION_SRAM", *defines],
