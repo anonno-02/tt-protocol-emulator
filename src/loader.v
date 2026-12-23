@@ -1,4 +1,7 @@
-module vicarius_loader (
+module vicarius_loader #(
+    parameter EVENT_PRESENT = 1'b1,
+    parameter WAVE_PRESENT = 1'b1
+) (
     input  wire        clk,
     input  wire        rst_n,
     input  wire [3:0]  data,
@@ -19,6 +22,7 @@ module vicarius_loader (
     output reg         event_enable,
     output reg         waveform_enable,
     output reg  [59:0] waveform_config,
+    output reg         trace_bank,
     output wire        trace_cmd_valid,
     output wire [3:0]  trace_cmd,
     input  wire        trace_cmd_ready,
@@ -50,14 +54,15 @@ module vicarius_loader (
     reg [27:0] word_shift;
     reg marked_words;
     reg has_rules;
-    reg has_trace, launched;
+    reg has_trace, dual_trace, wave_format, launched;
     reg [5:0] config_nibble;
     reg [6:0] data_length;
 
     // The host holds the nibble until acknowledgment. The request synchronizer
     // gives the registered data a full cycle to settle before it is consumed.
     wire received = req_sync != ack;
-    assign trace_cmd_valid = rst_n && received && state == LOCKED && has_trace && launched;
+    wire bank_command = dual_trace && (sampled_data == 4'h8 || sampled_data == 4'h9);
+    assign trace_cmd_valid = rst_n && received && state == LOCKED && has_trace && launched && !bank_command;
     assign trace_cmd = sampled_data;
     wire [7:0] requested_length = {sampled_data, length_low};
     wire [8:0] current_length = bank_b ? program_length_b : program_length;
@@ -96,6 +101,9 @@ module vicarius_loader (
             bank_b         <= 1'b0;
             has_rules      <= 1'b0;
             has_trace      <= 1'b0;
+            dual_trace     <= 1'b0;
+            wave_format    <= 1'b0;
+            trace_bank     <= 1'b0;
             launched       <= 1'b0;
             event_enable   <= 1'b0;
             waveform_enable <= 1'b0;
@@ -155,37 +163,29 @@ module vicarius_loader (
                             marked_words <= sampled_data == 4'd2;
                             state <= LENGTH_LOW;
                         end else if (sampled_data == 4'd3 || sampled_data == 4'd4 ||
-`ifdef VICARIUS_WAVEFORM_ONLY
-                                     sampled_data == 4'd6) begin
-`else
-                                     sampled_data == 4'd5) begin
-`endif
+                                     (sampled_data == 4'd5 && EVENT_PRESENT) ||
+                                     (sampled_data == 4'd6 && WAVE_PRESENT) ||
+                                     (sampled_data == 4'd7 && EVENT_PRESENT && WAVE_PRESENT)) begin
                             extended <= 1'b1;
                             marked_words <= 1'b1;
                             has_rules <= sampled_data != 4'd3;
                             has_trace <= sampled_data >= 4'd5;
+                            dual_trace <= sampled_data == 4'd7;
+                            wave_format <= sampled_data >= 4'd6;
+                            trace_bank <= sampled_data == 4'd6;
                             state <= sampled_data >= 4'd5 ? TRACE_CONFIG : DUAL_MODE;
                         end else begin
                             state <= LOCKED;
                         end
                     end
                     TRACE_CONFIG: begin
-`ifdef VICARIUS_WAVEFORM_ONLY
-                        if (sampled_data <= 4'd1) begin
-                            waveform_enable <= sampled_data[0];
+                        if (sampled_data <= (dual_trace ? 4'd3 : 4'd1)) begin
+                            event_enable <= dual_trace ? sampled_data[0] : (!wave_format && sampled_data[0]);
+                            waveform_enable <= dual_trace ? sampled_data[1] : (wave_format && sampled_data[0]);
                             config_nibble <= 0;
-                            state <= WAVE_CONFIG;
+                            state <= wave_format ? WAVE_CONFIG : DUAL_MODE;
                         end else
                             state <= LOCKED;
-`elsif VICARIUS_NO_EVENT_RECORDER
-                        state <= LOCKED;
-`else
-                        if (sampled_data <= 4'd1) begin
-                            event_enable <= sampled_data[0];
-                            state <= DUAL_MODE;
-                        end else
-                            state <= LOCKED;
-`endif
                     end
                     WAVE_CONFIG: begin
                         waveform_config <= {sampled_data, waveform_config[59:4]};
@@ -281,6 +281,8 @@ module vicarius_loader (
                             nibble_index <= 3'd1;
                         end
                     end
+                    LOCKED: if (launched && bank_command)
+                        trace_bank <= sampled_data[0];
                     default: state <= LOCKED;
                 endcase
             end

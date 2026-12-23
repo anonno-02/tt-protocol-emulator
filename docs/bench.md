@@ -2,7 +2,7 @@
 
 [Project overview](../README.md) · [Instruction reference](isa.md) · [Verification](../test/README.md) · [USB simulation guide](usb.md) · [Ethernet simulation guide](ethernet.md) · [CAN simulation guide](can.md)
 
-These individual demos run on Vicarius V0.5 and have been verified in digital simulation. Physical board and Arduino bench checks are pending. The included MicroPython loader defaults older uploads to 20 MHz and V1.0 version 3–5 images to 60 MHz, with an explicit clock selection available. The 60 MHz JTAG, SWD, CAN, 1-Wire, DHT, hardware-burst SPI, buffered USB and Ethernet results use a separate simulation clock.
+These individual demos run on Vicarius V0.5 and have been verified in digital simulation. Physical board and Arduino bench checks are pending. The included MicroPython loader defaults older uploads to 20 MHz and V1.0 version 3–7 images to 60 MHz, with an explicit clock selection available. The 60 MHz JTAG, SWD, CAN, 1-Wire, DHT, hardware-burst SPI, buffered USB and Ethernet results use a separate simulation clock.
 
 ### V1.0 H2 concurrent SPI and DHT22
 
@@ -89,6 +89,35 @@ python tools/waveform_capture.py waveform.hex --vcd waveform.vcd
 ```
 
 Open the VCD in GTKWave or another VCD viewer. Inputs, output latches, enables, both rule verdicts, the actual trigger and the sampled trigger flag are separate signals. A low DHT output-enable bit indicates a released pin. The early-request capture shows a silent sensor and rule 2 timeout. The accepted capture contains the low and released portions of the sensor preamble. Both examples are simulation-verified. Board use awaits physical validation.
+
+### V1.0 H6 correlated event and waveform capture
+
+Generate a single version-7 upload for the two independent recorders.
+
+```powershell
+python test/dual_program.py --reactive --record-both | Set-Content -Encoding ascii reactive_dual.nibbles
+```
+
+The event log records the SPI reply match, DHT qualification and sensor preamble. The waveform triggers at DHT qualification and uses divider 60 and history 64. At 60 MHz both traces refer to the same source-cycle epoch.
+
+On a compatible future dual-recorder demo board:
+
+```python
+from demoboard_loader import load_vicarius, read_event_capture, read_waveform_capture
+load_vicarius("reactive_dual.nibbles")
+# Perform the SPI exchange and DHT host request.
+read_waveform_capture("waveform.hex")
+read_event_capture("events.hex")
+```
+
+The board helper selects the appropriate bank automatically. Read the waveform after its trigger window ends. The event bank may continue recording during waveform readback. The event read command freezes that bank. Copy both files to the computer to export the correlated timelines.
+
+```powershell
+python tools/event_capture.py events.hex --csv events.csv --rule 0x1 0x100 60000 120000 --rule 0x100 0x200 1740 1860
+python tools/waveform_capture.py waveform.hex --vcd waveform.vcd
+```
+
+Cycle numbers and rounded picosecond timestamps align across the event CSV and waveform VCD. The host routines and independent pin behavior have been verified in simulation. Physical bench validation remains pending.
 
 ## Generate an upload file
 

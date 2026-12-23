@@ -44,13 +44,18 @@ def main():
                         help="Exclude the event recorder for an independent hardware study")
     parser.add_argument("--waveform-only", action="store_true",
                         help="Build the H5 waveform-only candidate")
+    parser.add_argument("--event-only", action="store_true", help="Build the H4 event-only candidate")
     args = parser.parse_args()
+    if args.event_only and (args.waveform_only or args.without_event):
+        parser.error("Select a single physical recorder configuration")
     config_path = Path("src/config.json")
     config = json.loads(config_path.read_text())
     config["CLOCK_PERIOD"] = 1000 / args.clock
     defines = ["VICARIUS_NO_EVENT_RECORDER"] if args.without_event else []
     if args.waveform_only:
         defines.append("VICARIUS_WAVEFORM_ONLY")
+    elif args.event_only:
+        defines.append("VICARIUS_EVENT_ONLY")
     if defines:
         config["VERILOG_DEFINES"] = defines
 
@@ -61,10 +66,15 @@ def main():
         positions = {instance: [round(3.36 + offset, 2), 3.78]
                      for instance, offset in SRAM_X_OFFSETS.items()}
         # 27 stripe pitches from lane A, on the same legal row/site grid.
+        orientations = {}
         if args.waveform_only:
             positions["waveform_recorder.memory"] = [1217.28, 3.78]
         elif not args.without_event:
             positions["event_recorder.memory"] = [1217.28, 3.78]
+            if not args.event_only:
+                # Aligned Metal4 columns, separate rows. Signal edges face the channel.
+                positions["waveform_recorder.memory"] = [1217.28, 529.20]
+                orientations["waveform_recorder.memory"] = "N"
         config.update({
             "VERILOG_DEFINES": ["VICARIUS_INSTRUCTION_SRAM", *defines],
             "meta": {"flow": "Classic", "substituting_steps": {
@@ -86,7 +96,7 @@ def main():
             "RSZ_DONT_TOUCH_RX": r"^eco_buffer_[0-9]+(_net)?$",
             "MACROS": {MACRO: {
                 "instances": {
-                    instance: {"location": position, "orientation": "FS"}
+                    instance: {"location": position, "orientation": orientations.get(instance, "FS")}
                     for instance, position in positions.items()
                 },
                 "gds": [f"{base}/gds/{MACRO}.gds"],

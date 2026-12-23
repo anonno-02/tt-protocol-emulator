@@ -349,6 +349,15 @@ def waveform_upload_nibbles(program_a, program_b=None, *, divider=60, pre=128,
     return [0, 0, 6, frame[3], *config, *frame[4:]]
 
 
+def dual_trace_upload_nibbles(program_a, program_b=None, *, event_enable=True,
+                              waveform_enable=True, **options):
+    """Version 7: two independent trace banks on the same source timeline."""
+    if type(event_enable) is not bool or type(waveform_enable) is not bool:
+        raise ValueError("Recorder enables must be Boolean")
+    frame = waveform_upload_nibbles(program_a, program_b, enable=waveform_enable, **options)
+    return [0, 0, 7, int(event_enable) | int(waveform_enable) << 1, *frame[4:]]
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description="Print a UART transmit or receive-and-echo frame.")
     mode = parser.add_mutually_exclusive_group(required=True)

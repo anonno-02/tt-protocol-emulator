@@ -6,9 +6,9 @@
 
 | Check | Result |
 | --- | --- |
-| V1.0 H5 flip-flop RTL regression | 136/136 passed across both recorder configurations |
-| V1.0 H5 SRAM RTL regression | 136/136 passed across both recorder configurations |
-| Assembler and host frame validation | 8/8 passed |
+| V1.0 H6 flip-flop RTL regression | 141/141 passed on the combined build |
+| V1.0 H6 SRAM RTL regression | 141/141 passed on the combined build |
+| Assembler and host frame validation | 9/9 passed |
 | V1.0 study and trace decoder tests | 16/16 passed |
 | V0.5 frozen SRAM layout at 60 MHz | GDS and precheck passed; see [corner results](#framed-buffered-rtl-freeze-at-60-mhz) |
 | V1.0 H3 global-route physical review | Typical setup and hold pass; zero global-route overflow; four SRAM input slew violations identified. [Measured results](../docs/v1-area-budget.md#h3-physical-feasibility-at-60-mhz) |
@@ -18,6 +18,40 @@
 | 1-Wire DS18B20 discovery and function commands | 6/6 passed with each instruction memory |
 | DHT11/DHT22 response, repeated transactions and boundaries | 5/5 passed with each instruction memory |
 | Physical bench | Pending |
+
+### V1.0 H6 verification
+
+The combined four-bank build preserves all 136 H5 test names, including the five event and five waveform cases, and adds five 60 MHz combined-recorder checks. All H4/H5 uploads use their previous layouts; version 7 selects the two independent banks using commands 8 and 9.
+
+| H6 test | Verified behavior |
+| --- | --- |
+| Simultaneous writes and full isolation | Both recorders write on the same 256 consecutive source cycles, waveform freezes, event detects later loss, readback preserves every record |
+| Event stops while waveform runs | Event freezes before the waveform trigger; readout of the event bank and refusal of an active waveform read leave its trigger timeline intact |
+| Interleaved readback and reset | Swap banks midway through header/word readout, preserve nibble cursors, clear both histories on reset, reject malformed or incomplete frames |
+| Recording modes and feedback | Neither, event-only, waveform-only and simultaneous capture produce identical output latch, OE and rule-status sequences |
+| Correlated reactive signature | Accepted and early SPI/DHT22 cases, actual pin-level response, matching event and waveform trigger timestamps, offline replay and exported CSV/VCD |
+
+Both memory variants passed the five targeted checks and the full combined RTL regression. Independent XML inventory comparison confirmed 141 unique executed cases per variant, including the original 114 V0.5 tests, with zero missing, duplicate, skipped or failed cases. Eight parallel simulation groups completed in 21 minutes. All nine assembler/host and 16 model/decoder tests passed. The separate `dual_trace_range_tb` supplies the two final 32-bit source cycles to both recorders, checks that both banks freeze at the maximum, and interleaves header/record reads. Both memory variants passed this isolated boundary test.
+
+```sh
+iverilog -g2012 -s dual_trace_range_tb -o range.vvp src/event_recorder.v src/waveform_recorder.v test/dual_trace_range_tb.v
+vvp range.vvp
+```
+
+Use the SRAM behavioral models and `-D VICARIUS_INSTRUCTION_SRAM -D FUNCTIONAL -D SIM` for the SRAM version.
+
+#### Correlated signature experiment
+
+| Case | SPI success | DHT qualification / waveform trigger | Preamble marker | Waveform end | Event end |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Early request | 593 | 54,600 | — | 66,060 | 79,704 |
+| Accepted request | 593 | 90,601 | 92,397 | 102,120 | 433,718 |
+
+Each capture contains 256 waveform samples at divider 60. The live and replayed first rule report early/pass for the two cases, with the second rule reporting timeout/pass. The accepted DHT22 frame is `02 92 80 7B 8F`. The preamble marker at cycle 92,397 precedes the first scheduled sample asserting DHT output enable by less than one divider. In the early case the sensor never enables its output. The event recorder remains active during waveform capture/readback, as shown by its later end cycles.
+
+Generate the upload with `python test/dual_program.py --reactive --record-both`. Run `python test/run_rtl.py` for the complete combined suite, or set `COCOTB_TEST_FILTER=test_h6_` to select the five new tests. Add `--sram-model-dir test/sim_build` for the SRAM model. The results include `dual_pass_event.hex`, `dual_pass_event.csv`, `dual_pass_wave.hex`, `dual_pass_wave.vcd` and equivalent early-request files. The event and waveform decoders retain a common absolute epoch.
+
+The [mapped H6 area](../docs/v1-area-budget.md#h6-mapped-dual-recorder-candidate) is 256,138.73 µm² of standard cells and four SRAMs. The 60 MHz global-route physical diagnostic follows the complete regression.
 
 ### V1.0 H5 verification
 
@@ -69,7 +103,7 @@ The reactive upload uses D=60 and P=64. The exact trigger cycle for the early po
 | Early | 50,760 | 54,600 | 66,060 | Early | Timeout |
 | Accepted | 86,820 | 90,601 | 102,120 | Pass | Pass |
 
-Generate the demo with `python test/dual_program.py --reactive --record-waveform`. From the repository root run `python test/run_rtl.py --waveform-only` for H5 tests, or add `--sram-model-dir test/sim_build` for the SRAM models if available there. Use `--waveform-only --compatibility` to run H1–H3 and the original protocol suite on the waveform-only hardware. The normal runner without the waveform switch retains the event-only H4 tests.
+Generate the demo with `python test/dual_program.py --reactive --record-waveform`. From the repository root run `python test/run_rtl.py --waveform-only` for H5 tests, or add `--sram-model-dir test/sim_build` for the SRAM models if available there. Use `--waveform-only --compatibility` to run H1–H3 and the original protocol suite on the waveform-only hardware. Run `python test/run_rtl.py --event-only` for the independent H4 recorder tests. The default H6 runner includes both recorders and the complete suite.
 
 Local evidence under `test/sim_build/v1-h5-regression/sram/h5/` includes the chronological raw captures `waveform_ring.hex`, `waveform_pass.hex` and `waveform_early.hex` and their exported VCD files. Run `python tools/waveform_capture.py waveform_pass.hex --vcd waveform_pass.vcd` after copying a capture. The VCD export was reproduced byte-for-byte from the actual SRAM readback.
 

@@ -21,12 +21,12 @@ def _extended_image(frame, offset, word_nibbles):
 
 
 def _dual_image_offset(frame):
-    trace = frame[2] in (5, 6)
-    extra = 16 if frame[2] == 6 else int(trace)
+    trace = frame[2] in (5, 6, 7)
+    extra = 16 if frame[2] in (6, 7) else int(trace)
     mode_offset = 3 + extra
-    if trace and (len(frame) < 45 + extra or frame[3] not in (0, 1)):
+    if trace and (len(frame) < 45 + extra or frame[3] > (3 if frame[2] == 7 else 1)):
         raise ValueError("Invalid trace recorder configuration")
-    if frame[2] == 6 and (frame[6] > 3 or frame[13] not in (0, 1, 2, 3, 5, 6, 7)
+    if frame[2] in (6, 7) and (frame[6] > 3 or frame[13] not in (0, 1, 2, 3, 5, 6, 7)
                            or frame[18] > 1):
         raise ValueError("Invalid waveform trigger configuration")
     if frame[mode_offset] not in ((0, 1, 2) if trace else (1, 2)):
@@ -63,11 +63,11 @@ def _read_frame(path):
         raise ValueError("Missing word count or run nibble")
     word_count = frame[0] | (frame[1] << 4)
     if word_count == 0:
-        if len(frame) < 8 or frame[2] not in (1, 2, 3, 4, 5, 6):
+        if len(frame) < 8 or frame[2] not in (1, 2, 3, 4, 5, 6, 7):
             raise ValueError("Invalid extended frame header")
-        if frame[2] in (3, 4, 5, 6):
+        if frame[2] in (3, 4, 5, 6, 7):
             end, _ = _extended_image(frame, _dual_image_offset(frame), 8)
-            if frame[2] not in (5, 6) or frame[19 if frame[2] == 6 else 4] != 0:
+            if frame[2] not in (5, 6, 7) or frame[19 if frame[2] in (6, 7) else 4] != 0:
                 end, _ = _extended_image(frame, end, 8)
         else:
             end, _ = _extended_image(frame, 3, 8 if frame[2] == 2 else 6)
@@ -101,7 +101,7 @@ def load_vicarius(path, timeout_us=100_000, clock_hz=None):
     if not 1 <= timeout_us <= 1_000_000:
         raise ValueError("ACK timeout must be between 1 and 1,000,000 microseconds")
     frame = _read_frame(path)
-    multi_format = frame[:2] == [0, 0] and frame[2] in (3, 4, 5, 6)
+    multi_format = frame[:2] == [0, 0] and frame[2] in (3, 4, 5, 6, 7)
     if clock_hz is None:
         clock_hz = 60_000_000 if multi_format else CLOCK_HZ
     if clock_hz not in (20_000_000, 60_000_000):
@@ -158,7 +158,7 @@ def load_vicarius(path, timeout_us=100_000, clock_hz=None):
 
     if multi_format:
         end, count_a = _extended_image(frame, _dual_image_offset(frame), 8)
-        if frame[2] in (5, 6) and frame[19 if frame[2] == 6 else 4] == 0:
+        if frame[2] in (5, 6, 7) and frame[19 if frame[2] in (6, 7) else 4] == 0:
             return count_a
         _, count_b = _extended_image(frame, end, 8)
         return count_a + count_b
@@ -195,6 +195,7 @@ def _trace_commands(timeout_us):
 
 def _read_trace_capture(path, timeout_us, format_id, header_words):
     command = _trace_commands(timeout_us)
+    command(8 if format_id == 1 else 9)
 
     def read_word(first=0xD):
         word = command(first)
@@ -230,7 +231,9 @@ def read_event_capture(path, timeout_us=100_000):
 
 def trigger_waveform(timeout_us=100_000):
     """Send the manual waveform trigger to a version-6 session."""
-    _trace_commands(timeout_us)(0xF)
+    command = _trace_commands(timeout_us)
+    command(9)
+    command(0xF)
 
 
 def read_waveform_capture(path, timeout_us=100_000):

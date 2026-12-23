@@ -212,6 +212,23 @@ The `B`, `C`, `D`, and `E` commands use the H4 stop/begin/next/exit handshake. `
 
 Reset clears validity, metadata and the read session. No SRAM clear is required. The [VCD decoder](../tools/waveform_capture.py) validates metadata and reconstructs each absolute sample timestamp with integer rounding. It also exports the exact trigger edge between samples and the separate trigger-sample flag.
 
+### V1.0 dual capture (H6)
+
+The four-SRAM default build contains both independent recorders and accepts all previous upload formats. Version 5 selects the event bank and version 6 the waveform bank; both use their original frame format. Version 7 enables either, both, or neither recorder while preserving a single launch epoch.
+
+| Field | Nibbles |
+| --- | --- |
+| Prefix | `0 0 7` |
+| Enable flags | One nibble, bit 0 enables event capture, bit 1 enables waveform capture, bits 3–2 zero |
+| Waveform configuration | 15 nibbles, same fields as version 6 following its enable nibble |
+| Pin mode, feedback, timing rules and images | Same as version 6 |
+
+Use `dual_trace_upload_nibbles(..., event_enable=True, waveform_enable=True, divider=60, pre=64, event_mask=0x100)`. The event bank logs merged tags and long gaps. The waveform bank independently writes according to its divider, trigger and history limits. Both observe the same registered source cycle. The shared timestamp advances while either bank remains active and saturates before wrap. Each bank preserves its own end cycle.
+
+After a version-7 launch, commands `8` and `9` select the event and waveform banks respectively. The initial bank is the event recorder. The existing `B`, `C`, `D`, `E` commands act on the selected bank. `F` requests a manual trigger when the waveform bank is selected and manual triggering is enabled. Bank selection preserves both read cursors. A frozen bank can be read while its counterpart is still recording. The readout formats remain 1 (event) and 2 (waveform); only the selected recorder delays ACK to supply its nibble. Neither recorder owns the engines or their instruction/packet stores.
+
+The independent event-only and waveform-only hardware study builds retain their original upload formats. The current source selects those builds with `VICARIUS_EVENT_ONLY` or `VICARIUS_WAVEFORM_ONLY`, respectively. `VICARIUS_NO_EVENT_RECORDER` excludes both recorders for the two-engine baseline study.
+
 ## Instruction set
 
 Instructions are 24 bits wide. Bit 23 is the most significant instruction bit. Branch destinations are zero-based addresses within each uploaded program. Unsupported encodings and out-of-range destinations stop execution.

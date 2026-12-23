@@ -5,11 +5,11 @@ import sys
 
 from dht_program import dht_sensor
 from spi_program import spi_burst_packet
-from uart_program import dual_upload_nibbles, event_upload_nibbles, timed_dual_upload_nibbles, waveform_upload_nibbles
+from uart_program import dual_upload_nibbles, dual_trace_upload_nibbles, event_upload_nibbles, timed_dual_upload_nibbles, waveform_upload_nibbles
 
 
 def spi_dht22_image(*, mode=0, lsb_first=False, humidity_tenths=658,
-                    temperature_tenths=-123, start_delay_clocks=None, reactive=False, record_events=False, record_waveform=False):
+                    temperature_tenths=-123, start_delay_clocks=None, reactive=False, record_events=False, record_waveform=False, record_both=False):
     if start_delay_clocks is None:
         start_delay_clocks = 0 if reactive else 51_240
     a, data_a = spi_burst_packet(
@@ -19,13 +19,13 @@ def spi_dht22_image(*, mode=0, lsb_first=False, humidity_tenths=658,
     b, data_b = dht_sensor(model="dht22", humidity_tenths=humidity_tenths,
                            temperature_tenths=temperature_tenths, reactive=reactive)
     options = dict(mode=1, data_a=data_a, data_b=data_b, pins_a=range(5), pins_b=(0,))
-    if (record_events or record_waveform) and not reactive:
+    if (record_events or record_waveform or record_both) and not reactive:
         raise ValueError("Recording requires --reactive")
-    if record_events and record_waveform:
+    if sum((record_events, record_waveform, record_both)) > 1:
         raise ValueError("Select one recorder for the independent H4/H5 builds")
     if reactive:
-        if record_waveform:
-            upload = waveform_upload_nibbles
+        if record_waveform or record_both:
+            upload = dual_trace_upload_nibbles if record_both else waveform_upload_nibbles
             options.update(divider=60, pre=64, event_mask=0x100)
         else:
             upload = event_upload_nibbles if record_events else timed_dual_upload_nibbles
@@ -47,12 +47,13 @@ if __name__ == "__main__":
     recording = parser.add_mutually_exclusive_group()
     recording.add_argument("--record-events", action="store_true")
     recording.add_argument("--record-waveform", action="store_true")
+    recording.add_argument("--record-both", action="store_true")
     args = parser.parse_args()
     try:
         frame, a, b = spi_dht22_image(mode=args.spi_mode, lsb_first=args.lsb_first,
                                      humidity_tenths=args.humidity_tenths,
                                      temperature_tenths=args.temperature_tenths,
-                                     reactive=args.reactive, record_events=args.record_events, record_waveform=args.record_waveform)
+                                     reactive=args.reactive, record_events=args.record_events, record_waveform=args.record_waveform, record_both=args.record_both)
     except ValueError as exc:
         parser.error(str(exc))
     print(f"Engine A: {a[0]}/256 words, {a[1]}/64 data bytes", file=sys.stderr)

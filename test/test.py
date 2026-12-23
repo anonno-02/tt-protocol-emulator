@@ -1104,7 +1104,7 @@ async def read_uart_echo(dut):
 @cocotb.test()
 async def test_loader_bounds_and_reset(dut):
     host = LoaderHost(dut)
-    for header in ((0, 0, 7), (1, 8)):  # Unsupported version and oversized legacy frame.
+    for header in ((0, 0, 8), (1, 8)):  # Unsupported version and oversized legacy frame.
         await host.reset()
         for nibble in [*header, *upload_nibbles([drive(1, 4)])]:
             await host.send(nibble)
@@ -5254,7 +5254,7 @@ async def test_h1_marked_loader_reject_and_reset(dut):
         assert int(dut.uio_oe.value) == 0
         assert await host.sample_marker() == 0
     await host.reset()
-    for bad in ([0, 0, 7], [0, 0, 2, 0, 0, 1, 4], frame[:-1] + [0xB]):
+    for bad in ([0, 0, 8], [0, 0, 2, 0, 0, 1, 4], frame[:-1] + [0xB]):
         for nibble in bad + [0xA]:
             await host.send(nibble)
         await ClockCycles(dut.clk, 8, rising=False)

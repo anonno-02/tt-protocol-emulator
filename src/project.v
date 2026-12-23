@@ -23,9 +23,11 @@ module tt_um_top_ggly_frvr (
     wire [8:0] program_length, program_length_b;
     wire [1:0] pin_mode;
     wire bank_b;
-    wire event_enable, trace_cmd_valid, trace_cmd_ready, trace_read_mode;
+    wire event_enable, trace_cmd_valid, trace_cmd_ready, trace_read_mode, trace_bank;
+    wire event_ready, wave_ready, event_read_mode, wave_read_mode;
+    wire [3:0] event_reply, wave_reply;
     wire [3:0] trace_cmd, trace_reply;
-    wire event_active, waveform_enable;
+    wire event_active, waveform_active, waveform_enable;
     wire [59:0] waveform_config;
     wire [159:0] rule_config;
     wire [3:0] feedback_select;
@@ -42,7 +44,25 @@ module tt_um_top_ggly_frvr (
     wire [7:0] input_b = {4'b0, balanced ? uio_in[5:4] : 2'b0, uio_in[7:6]};
     wire [7:0] out_a, oe_a, out_b, oe_b;
 
-    vicarius_loader loader (
+`ifdef VICARIUS_WAVEFORM_ONLY
+    localparam EVENT_PRESENT = 1'b0, WAVE_PRESENT = 1'b1;
+    `define VICARIUS_INCLUDE_WAVE
+`elsif VICARIUS_EVENT_ONLY
+    localparam EVENT_PRESENT = 1'b1, WAVE_PRESENT = 1'b0;
+    `define VICARIUS_INCLUDE_EVENT
+`elsif VICARIUS_NO_EVENT_RECORDER
+    localparam EVENT_PRESENT = 1'b0, WAVE_PRESENT = 1'b0;
+`else
+    localparam EVENT_PRESENT = 1'b1, WAVE_PRESENT = 1'b1;
+    `define VICARIUS_INCLUDE_EVENT
+    `define VICARIUS_INCLUDE_WAVE
+`endif
+
+    assign trace_cmd_ready = trace_bank ? wave_ready : event_ready;
+    assign trace_read_mode = trace_bank ? wave_read_mode : event_read_mode;
+    assign trace_reply = trace_bank ? wave_reply : event_reply;
+
+    vicarius_loader #(.EVENT_PRESENT(EVENT_PRESENT), .WAVE_PRESENT(WAVE_PRESENT)) loader (
         .clk(clk),
         .rst_n(rst_n),
         .data(ui_in[3:0]),
@@ -62,7 +82,7 @@ module tt_um_top_ggly_frvr (
         .feedback_select(feedback_select),
         .event_enable(event_enable),
         .waveform_enable(waveform_enable), .waveform_config(waveform_config),
-        .trace_cmd_valid(trace_cmd_valid), .trace_cmd(trace_cmd),
+        .trace_bank(trace_bank), .trace_cmd_valid(trace_cmd_valid), .trace_cmd(trace_cmd),
         .trace_cmd_ready(trace_cmd_ready),
         .extended(extended),
         .run(run)
@@ -127,10 +147,10 @@ module tt_um_top_ggly_frvr (
     always @(posedge clk) begin
         if (!rst_n || run)
             trace_cycle <= 32'd0;
-        else if (event_active && !(&trace_cycle))
+        else if ((event_active || waveform_active) && !(&trace_cycle))
             trace_cycle <= trace_cycle + 32'd1;
     end
-`ifdef VICARIUS_WAVEFORM_ONLY
+`ifdef VICARIUS_INCLUDE_WAVE
     // Independent physical-input synchronizer, before virtual input substitution.
     (* async_reg = "true" *) reg [7:0] trace_meta, trace_sync;
     always @(posedge clk) begin
@@ -148,21 +168,27 @@ module tt_um_top_ggly_frvr (
         .tags({event_tags_b, event_tags}), .pins_in(trace_sync),
         .pins_out(uio_out), .pins_oe(uio_oe),
         .rule_status({rule_status_b, rule_status_a}),
-        .cmd_valid(trace_cmd_valid), .cmd(trace_cmd), .cmd_ready(trace_cmd_ready),
-        .read_mode(trace_read_mode), .reply(trace_reply), .active(event_active)
+        .cmd_valid(trace_cmd_valid && trace_bank), .cmd(trace_cmd), .cmd_ready(wave_ready),
+        .read_mode(wave_read_mode), .reply(wave_reply), .active(waveform_active)
     );
-`elsif VICARIUS_NO_EVENT_RECORDER
-    assign trace_cmd_ready = 1'b1;
-    assign trace_read_mode = 1'b0;
-    assign trace_reply = 4'd0;
-    assign event_active = 1'b0;
 `else
+    assign wave_ready = 1'b1;
+    assign wave_read_mode = 1'b0;
+    assign wave_reply = 4'd0;
+    assign waveform_active = 1'b0;
+`endif
+`ifdef VICARIUS_INCLUDE_EVENT
     vicarius_event_recorder event_recorder (
         .clk(clk), .rst_n(rst_n), .run(run), .enable(event_enable),
         .cycle(trace_cycle), .tags({event_tags_b, event_tags}),
-        .cmd_valid(trace_cmd_valid), .cmd(trace_cmd), .cmd_ready(trace_cmd_ready),
-        .read_mode(trace_read_mode), .reply(trace_reply), .active(event_active)
+        .cmd_valid(trace_cmd_valid && !trace_bank), .cmd(trace_cmd), .cmd_ready(event_ready),
+        .read_mode(event_read_mode), .reply(event_reply), .active(event_active)
     );
+`else
+    assign event_ready = 1'b1;
+    assign event_read_mode = 1'b0;
+    assign event_reply = 4'd0;
+    assign event_active = 1'b0;
 `endif
 
     // Lane B's local pins 0/1 map to physical 6/7 in both split modes.
@@ -181,8 +207,15 @@ module tt_um_top_ggly_frvr (
                      (ui_in[5] ? selected_tags[7:4] : selected_tags[3:0]), ack};
     wire _unused = &{1'b0, ena, ui_in[7], out_b[7:4], oe_b[7:4], waveform_enable, waveform_config, event_enable
 `ifdef VICARIUS_NO_EVENT_RECORDER
-                    , trace_cmd_valid, trace_cmd, event_active
+                    , trace_cmd_valid, trace_cmd, event_active, waveform_active
 `endif
                     };
 
 endmodule
+
+`ifdef VICARIUS_INCLUDE_EVENT
+`undef VICARIUS_INCLUDE_EVENT
+`endif
+`ifdef VICARIUS_INCLUDE_WAVE
+`undef VICARIUS_INCLUDE_WAVE
+`endif

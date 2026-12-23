@@ -3,7 +3,7 @@ project:
   title:        "Vicarius"      # Project title
   author:       "Md Abrar Shahriar Kabir"      # Your name
   discord:      ""
-  description:  "Dual programmable protocol engines with timing rules and an independent event recorder."
+  description:  "Dual programmable protocol engines, timing rules, event and waveform recorders."
   language:     "Verilog" # other examples include SystemVerilog, Amaranth, VHDL, etc
   clock_hz:     20000000       # Clock frequency in Hz (or 0 if not applicable)
 

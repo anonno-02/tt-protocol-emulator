@@ -6,7 +6,7 @@
 
 For example, a controller reads a status byte over SPI. A millisecond later, it polls an emulated sensor. Vicarius could check the time between those transactions, deliberately leave the sensor silent on an early poll and record the events that explain the failure. An engineer could change the permitted delay and repeat the test without rewriting the protocol implementations.
 
-**Evidence boundary.** [Vicarius V0.5](https://github.com/anonno-02/tt-protocol-emulator/commit/9b23dc76a766402b2fec9d4a6ecaaf70ae0acacf) has passed the full physical flow. V1.0 H3 has preliminary global-route results. H4 implements event recording and host readback. H5 implements triggered waveform capture and VCD export in an independent three-SRAM build. The combined recorder and its physical qualification remain planned.
+**Evidence boundary.** [Vicarius V0.5](https://github.com/anonno-02/tt-protocol-emulator/commit/9b23dc76a766402b2fec9d4a6ecaaf70ae0acacf) has passed the full physical flow. V1.0 H3 has preliminary global-route results. H4 implements event recording and host readback. H5 implements triggered waveform capture and VCD export in an independent three-SRAM build. H6 combines both recorders in a four-SRAM implementation. Physical qualification remains pending.
 
 ## Why change the design?
 
@@ -232,6 +232,28 @@ The waveform recorder module maps to 21,821.30 µm² and 215 sequential cells. T
 The prepared hardware build uses `python .github/scripts/prepare-hardening.py --clock 60 --memory sram --waveform-only` in a disposable checkout. The waveform SRAM occupies the third provisional origin (1217.28, 3.78) µm FS. Configuration checks confirm three macro instances, three power connections and 132 distinct SRAM input slew targets. Physical placement, routing, input slew and all-corner setup/hold still require a build. No H5 remote build was launched.
 
 The same synthesis procedure as H4 uses the additional `-D VICARIUS_WAVEFORM_ONLY` define and `src/waveform_recorder.v` source. Local mapped hierarchy and area summary are in `test/sim_build/v1-h5-synth/`.
+
+### H6 mapped dual-recorder candidate
+
+The H6 default build contains two private instruction stores and both independent recorders. Version 7 shares a launch epoch and uses commands 8 and 9 to select the readback bank. The H4 and H5 captures retain their previous record and sample formats.
+
+| Hierarchical mapping, slow CMOS5L library | H3 | H4 | H5 | H6 |
+| --- | ---: | ---: | ---: | ---: |
+| Standard-cell area (µm²) | 214,419.18 | 228,716.16 | 245,891.19 | 256,138.73 |
+| Sequential cells | 2,144 | 2,294 | 2,474 | 2,591 |
+| SRAM macros | 2 | 3 | 3 | 4 |
+| Macro footprint (µm²) | 98,977 | 148,465.5 | 148,465.5 | 197,954 |
+
+The H6 increment is 41,719.56 µm² of mapped standard cells (19.46% over H3). Sharing the loader and timestamp keeps the combined measurement about 4,049 µm² below the additive H4/H5 projection. The event and waveform controller modules retain their H4/H5 mapped areas. Based on the H3 placed cell area and the 1.47 increment allowance, the estimated routed cell area is 368,421 µm² and row occupancy is 38.3%. The actual four-macro diagnostic will replace this estimate.
+
+| Instance | Origin (µm) | Orientation |
+| --- | --- | --- |
+| Engine A instruction SRAM | (3.36, 3.78) | FS |
+| Engine B instruction SRAM | (677.76, 3.78) | FS |
+| Event SRAM | (1217.28, 3.78) | FS |
+| Waveform SRAM | (1217.28, 529.20) | N |
+
+The macro footprints fit inside the actual H3 core without overlap, on the cell-site grid and the same Metal4 stripe phase. The two trace SRAMs share x columns with opposite vertical orientations, so their signal edges face the channel and their power columns align. The reference stripe extension explicitly supports stacked SRAMs on common columns. The local configuration check confirms four power connections and 176 distinct slew report targets. The physically measured H3 buffer sites require renewed legality and slew checks in the new placement. Synthesis and configuration evidence is in `test/sim_build/v1-h6-synth/`.
 
 Row use counts standard cells against the placement rows left after SRAM clearance. Core use includes the physical macro area. The [60% placement target](../src/config.json) is a planning reference. It does not establish that the layout routes or meets timing.
 

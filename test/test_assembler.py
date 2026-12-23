@@ -7,7 +7,7 @@ from pathlib import Path
 from assembler import Assembler
 from uart_program import (
     HALT, branch_byte, branch_eq, drive, jump, print_upload, upload_nibbles,
-    dual_upload_nibbles, event_upload_nibbles, timed_dual_upload_nibbles, waveform_upload_nibbles,
+    dual_upload_nibbles, dual_trace_upload_nibbles, event_upload_nibbles, timed_dual_upload_nibbles, waveform_upload_nibbles,
 )
 
 
@@ -202,11 +202,11 @@ def test_board_event_readback(tmp_path, monkeypatch, format_id):
     output = tmp_path / "events.hex"
     if format_id == 1:
         assert loader.read_event_capture(output) == 2
-        prefix = []
+        prefix = [8]
     else:
         loader.trigger_waveform()
         assert loader.read_waveform_capture(output) == 2
-        prefix = [0xF]
+        prefix = [9,0xF,9]
     assert [int(word, 16) for word in output.read_text().split()] == words
     assert board.commands == prefix + [0xB, 0xC] + [0xD] * (len(nibbles)-1) + [0xE]
 
@@ -234,3 +234,22 @@ def test_waveform_frame_validation(tmp_path):
                {"rule":4},{"rise":256},{"manual":1}):
         with pytest.raises(ValueError):
             waveform_upload_nibbles([HALT],**kw)
+
+
+
+def test_dual_trace_frame_validation(tmp_path):
+    path = Path(__file__).resolve().parents[1] / "examples" / "demoboard_loader.py"
+    spec = importlib.util.spec_from_file_location("demoboard_loader", path)
+    loader = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(loader)
+    upload = tmp_path/"dual.nibbles"
+    for event in (False,True):
+        for wave in (False,True):
+            frame=dual_trace_upload_nibbles([HALT],[HALT],mode=1,event_enable=event,waveform_enable=wave)
+            assert frame[:4]==[0,0,7,int(event)|int(wave)<<1]
+            upload.write_text(" ".join(f"{n:X}" for n in frame))
+            assert loader._read_frame(upload)==frame
+            frame[3]=4
+            upload.write_text(" ".join(f"{n:X}" for n in frame))
+            with pytest.raises(ValueError):
+                loader._read_frame(upload)

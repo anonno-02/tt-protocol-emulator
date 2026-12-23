@@ -13,7 +13,10 @@ def main(test_module="test"):
     parser.add_argument("--sram-model-dir", type=Path, help="Directory containing the two IHP SRAM Verilog models.")
     parser.add_argument("--waveform-only", action="store_true", help="Build the H5 waveform-only candidate")
     parser.add_argument("--compatibility", action="store_true", help="Run H1-H3 compatibility on the waveform-only build")
+    parser.add_argument("--event-only", action="store_true", help="Build the H4 event-only candidate")
     args = parser.parse_args()
+    if args.event_only and args.waveform_only:
+        parser.error("Select one independent recorder")
     if args.compatibility and not args.waveform_only:
         parser.error("--compatibility requires --waveform-only")
     test_dir = Path(__file__).resolve().parent
@@ -33,7 +36,12 @@ def main(test_module="test"):
         build_dir = build_dir / "waveform-only"
         if test_module == "test" and not args.compatibility:
             test_module = "test_waveform"
-    if test_module != "test":
+    if args.event_only:
+        defines["VICARIUS_EVENT_ONLY"] = 1
+        build_dir = build_dir / "event-only"
+    if test_module == "test" and not args.event_only and not args.waveform_only:
+        test_module = "test,test_waveform,test_dual_trace"
+    elif test_module != "test":
         build_dir = build_dir / test_module
     runner = get_runner("icarus")
     runner.build(
