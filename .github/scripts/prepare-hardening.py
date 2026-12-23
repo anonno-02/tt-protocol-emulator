@@ -96,6 +96,31 @@ H7_BUFFER_SITES = {
 }
 
 
+# The corrected H7 run reached extracted all-corner STA. The following
+# additions use the actual global-route and detailed-route placement snapshots
+# from run 51312779643. The margin covers measured route-extraction degradation.
+H7_SIGNOFF_BUFFER_SITES = {
+    "_20046_/Y": [856.80, 374.22],
+    "engine.imem/A_DOUT[10]": [123.36, 143.64],
+    "engine.imem/A_REN": [202.56, 143.64],
+    "engine_b.imem/A_DOUT[20]": [905.76, 143.64],
+    "event_recorder.memory/A_DIN[0]": [1194.24, 139.86],
+    "event_recorder.memory/A_DIN[1]": [1247.04, 154.98],
+    "event_recorder.memory/A_DIN[2]": [1257.12, 151.20],
+    "event_recorder.memory/A_DIN[3]": [1268.64, 143.64],
+    "event_recorder.memory/A_DIN[4]": [1265.76, 147.42],
+    "event_recorder.memory/A_DIN[5]": [1273.92, 139.86],
+    "event_recorder.memory/A_DIN[6]": [1287.36, 139.86],
+    "event_recorder.memory/A_DIN[7]": [1296.48, 139.86],
+    "fanout784/X": [372.48, 336.42],
+    "waveform_recorder.memory/A_DIN[28]": [1593.60, 510.30],
+    "waveform_recorder.memory/A_DIN[4]": [1262.40, 510.30],
+    "waveform_recorder.memory/A_DIN[5]": [1273.92, 510.30],
+    "waveform_recorder.memory/A_DIN[6]": [1284.96, 510.30],
+    "waveform_recorder.memory/A_DIN[7]": [1296.48, 510.30],
+}
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--clock", type=int, choices=(20, 48, 60), default=20)
@@ -198,8 +223,11 @@ def main():
         if not (args.event_only or args.waveform_only or args.without_event):
             config["INSERT_ECO_BUFFERS"] = [
                 {"target": target, "buffer": "sg13cmos5l_buf_8", "placement": site}
-                for target, site in H7_BUFFER_SITES.items()
+                for target, site in {**H7_BUFFER_SITES, **H7_SIGNOFF_BUFFER_SITES}.items()
             ]
+            # GRT repair reached +0.115 ns at the slow corner, but extracted
+            # timing fell to -1.897 ns. Reserve 2.5 ns for routing degradation.
+            config["GRT_RESIZER_SETUP_SLACK_MARGIN"] = 2.5
         if args.global_route:
             # New dual-engine placements can occupy the provisional H2 sites.
             # Measure SRAM drive, congestion and legal rows before fixing them.
@@ -207,6 +235,7 @@ def main():
             del config["INSERT_ECO_BUFFERS"]
             del config["RSZ_DONT_TOUCH_RX"]
             del config["GRT_RESIZER_SETUP_BUFFER_REMOVAL"]
+            config.pop("GRT_RESIZER_SETUP_SLACK_MARGIN", None)
     config_path.write_text(json.dumps(config, indent=2) + "\n")
     info = Path("info.yaml")
     text, count = re.subn(r"(?m)^(  clock_hz:\s*)\d+", rf"\g<1>{args.clock * 1_000_000}", info.read_text())

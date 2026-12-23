@@ -307,6 +307,38 @@ The exact failing net, `engine.write_data[14]`, is driven by `_21042_/X` and has
 
 The H7 post-ECO DEF was independently checked again against the matching SRAM LEF. All four SRAMs retain 19 VPWR and 19 VGND full-height aligned stripes each, with 2.34 µm minimum spacing between opposite rails and no overlap with opposite supply-pin columns. The dedicated routed power-grid check was configured after fill. Its mock connected and disconnected cases passed locally, but the actual run stopped before reaching that step. The gate-level runner passed two smoke cases using the local H6 mapped netlist and independently verified its 141-case XML aggregation. The actual final gate-level netlist was not produced. [Full build logs](https://github.com/anonno-02/tt-protocol-emulator/actions/runs/51309898957/artifacts/17652277979) and local `test/sim_build/v1-h7-signoff/` retain the evidence. The single authorized run was consumed. H7 stays open until the corrected candidate can be qualified.
 
+### H7 corrected full-run results at 60 MHz
+
+The single authorized repeat, [run 51312779643](https://github.com/anonno-02/tt-protocol-emulator/actions/runs/51312779643), built commit `8983d14` with the same four SRAMs, clock period of 16.6667 ns, LibreLane 3.1.0.dev4 and PDK `89d42ee6d2fd9b50b86a1aada6fee6673c3e6008`. The changed protection constraint resolved the previous resizer error. All 55 buffers remained dedicated to their SRAM terminals through detailed routing. The resizer inserted 14 additional hold-delay buffers and the flow reached extracted multi-corner STA, power-grid analysis, GDS streaming and LVS. The final slow-corner setup checker blocked release; precheck and the full gate-level job were skipped.
+
+| Extracted timing corner | Worst setup (ns) | Worst hold (ns) | Setup TNS (ns) | Hold TNS (ns) | Slew violations | Capacitance violations |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Fast | +7.192386 | +0.070694 | 0 | 0 | 0 | 3 |
+| Typical | +3.918883 | +0.280917 | 0 | 0 | 4 | 2 |
+| Slow | −1.896970 | +0.617477 | −23.603889 | 0 | 13 | 1 |
+
+| Final routed electrical/geometry check | Result |
+| --- | --- |
+| Dedicated power-grid step | PASS, four SRAMs and all 12 supply terminals, both grids electrically connected |
+| Typical static IR drop | VPWR 0.222 mV, VGND 0.193 mV with the default source model |
+| Detailed-routing violations / antenna violations | 0 / 0 |
+| LVS | Zero errors |
+| Standard cells / four SRAMs | 376,813 / 197,954 µm² |
+| Physical GDS | Streamed internally; submission artifact withheld by failing setup gate |
+| Gate-level regression / Tiny Tapeout precheck | GitHub jobs skipped; three local routed-netlist smoke cases, pin geometry and KLayout DRC passed |
+
+The actual routed [power-grid report](https://github.com/anonno-02/tt-protocol-emulator/actions/runs/51312779643/artifacts/17656885060) confirms that the reference stripe extension solves the pre-extension connectivity warnings for this four-macro geometry. Magic reported 190 illegal-overlap findings in the SRAM flow. The actual streamed GDS independently passed the CMOS5L KLayout rule deck and its dependencies from the pinned PDK with zero DRC findings (332 report categories, zero items), and passed the Tiny Tapeout 8×4 pin geometry check using the final LEF. These local checks resolve the geometry evidence for this layout; the official complete Tiny Tapeout precheck job remains pending.
+
+All 176 SRAM input pins were reported at each corner. The 17 instruction SRAM input slew findings from H6 are resolved. The slow-corner maxima are 0.554389 ns (A REN), 0.399779 ns (B REN), 0.901124 ns (event DIN[4]) and 0.590675 ns (waveform DIN[5]), compared with the 0.5952 ns limit. Eight event DIN[0:7] inputs now violate that limit, and four are also above the typical limit. Five additional slow-corner slew findings are on a single combinational net driven by `_20046_/Y`. Capacitance violations originate on instruction outputs A DOUT[10], B DOUT[20] and `fanout784/X`. The three corners each report 183 fanout findings, including 172 clock-leaf outputs and eleven other drivers.
+
+#### Measured timing closure route
+
+The slow corner's worst path starts at engine A SRAM DOUT[0] and drives a register through the execution decode. Its SRAM clock-to-output delay is 5.5144 ns and subsequent logic includes several small high-fanout buffers. The separate output-enable paths also fail. The post-global-route setup repair reported +0.115 ns before detailed routing, while the extracted worst slack is −1.897 ns. The revised local configuration therefore targets a 2.5 ns setup repair margin at the post-global-route stage without changing the earlier floorplan or clock period. The measured degradation is approximately 2.012 ns. An interpolation of six slow-Liberty buffer arcs at the worst path's measured loads and input slews estimates 1.578 ns of independent arc-delay improvement if those buffers are upsized to `buf_4`; actual timing requires rerouting and extraction.
+
+The proposed local repair set adds 18 output/input buffers to the previous 55. This covers eight event input violations, five waveform margin inputs, lane A REN, the two SRAM output capacitance findings, the high-slew combinational driver and the high-capacitance fanout driver. All 18 targeted terminals exist in the run's pre-ECO DEF and the proposed sites were audited using both the actual pre-ECO and detailed-route placements, matching cell and macro LEF dimensions and preserving the prior site reservations. Keep the macro-side net protection fix, all-corner timing checks and routed electrical power validation. The 73-buffer configuration and 2.5 ns timing margin are local, unqualified repairs. No additional remote run was launched.
+
+The actual generated `final/nl` netlist passed three local cocotb smoke cases using the same gate simulation models: legacy timed instructions, simultaneous dual capture and interleaved readback/reset. Full gate-level regression is still required. The [full reports](https://github.com/anonno-02/tt-protocol-emulator/actions/runs/51312779643/artifacts/17656885060) and [extracted STA / IR subset](https://github.com/anonno-02/tt-protocol-emulator/actions/runs/51312779643/artifacts/17654948274) are stored in `test/sim_build/v1-h7-corrected/` along with the proposed sites, review JSON, local KLayout report `local-cmos5l-drc.lyrdb` and three gate-level smoke test results. Keep H7 open until the corrected physical candidate has positive setup and hold slack, zero slew violations across all corners, reviewed capacitance and fanout findings, and complete precheck and gate-level evidence.
+
 Row use counts standard cells against the placement rows left after SRAM clearance. Core use includes the physical macro area. The [60% placement target](../src/config.json) is a planning reference. It does not establish that the layout routes or meets timing.
 
 | Budget item | Standard | Adverse |

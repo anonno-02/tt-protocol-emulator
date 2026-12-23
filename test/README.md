@@ -11,7 +11,7 @@
 | Assembler and host frame validation | 9/9 passed |
 | V1.0 study and trace decoder tests | 16/16 passed |
 | V0.5 frozen SRAM layout at 60 MHz | GDS and precheck passed; see [corner results](#framed-buffered-rtl-freeze-at-60-mhz) |
-| V1.0 H7 full signoff attempt | Stopped in post-global-route hold repair after all 55 ECO insertions. Final GDS, precheck and gate-level regression pending. [H7 review](../docs/v1-area-budget.md#h7-signoff-attempt-at-60-mhz) |
+| V1.0 H7 corrected signoff attempt | All 55 ECO buffers preserved. Final power-grid, LVS and routing pass; slow setup −1.897 ns and residual slew/cap violations. GitHub precheck and gate-level jobs skipped. Local pinned CMOS5L KLayout DRC (zero violations), pin geometry and 3/3 routed-netlist smoke tests passed. [H7 results](../docs/v1-area-budget.md#h7-corrected-full-run-results-at-60-mhz) |
 | V1.0 H6 global-route physical review | Four SRAMs; typical setup +5.105 ns and hold +0.261 ns; zero overflow; 17 instruction SRAM input slew violations. [Measured results](../docs/v1-area-budget.md#h6-physical-feasibility-at-60-mhz) |
 | [GitHub gate-level regression at `16634b5`](https://github.com/anonno-02/tt-protocol-emulator/actions/runs/50525945731/job/155907425882) | 87/87 passed |
 | Standalone JTAG clock sweep | Passed with each instruction memory |
