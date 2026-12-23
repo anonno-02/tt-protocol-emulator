@@ -288,6 +288,25 @@ Both actual global-route placement snapshots were audited against the matching P
 
 The dual-recorder architecture remains the preferred H7 candidate based on area, nominal slack and routing feasibility. The separately preserved event-only candidate is available if the final four-macro signoff cannot qualify.
 
+### H7 signoff attempt at 60 MHz
+
+The single [full H7 flow](https://github.com/anonno-02/tt-protocol-emulator/actions/runs/51309898957) on `3546a16` used the 16.6667 ns clock, four SRAMs and LibreLane 3.1.0.dev4. The seven synthesizable HDL files and SRAM wrapper match H6, which passed all 141 RTL cases per memory variant. The hardening configuration targeted 55 load-local `sg13cmos5l_buf_8` repairs, comprising 14 earlier repairs, 17 measured H6 violations and 24 additional input transitions near the slow-corner margin. All sites were checked against both H6 global-route placements.
+
+The routed DEF at `41-odb-insertecobuffers` confirms 55 dedicated buffer outputs, each driving its selected SRAM pin. The run then stopped in `OpenROAD.ResizerTimingPostGRT`. Its three-corner resizer found 15 hold-margin endpoints, with initial worst slack +0.019 ns against the 0.05 ns repair margin. OpenROAD reported RSZ-3015 (no eligible loads) followed by RSZ-3009 on `_21042_/X`.
+
+The exact failing net, `engine.write_data[14]`, is driven by `_21042_/X` and has two input loads, `eco_buffer_9/A` and `eco_buffer_34/A`, driving lane A and B DIN[14]. The previous `RSZ_DONT_TOUCH_RX` matched both ECO instances and their output nets, making the two upstream input loads ineligible for delay insertion. The local correction restricts protection to `^eco_buffer_[0-9]+_net$` and disables post-global-route setup buffer removal. The failed placement confirms the two formerly locked loads are now eligible while all 55 macro-side nets remain protected. The full physical effect is unverified.
+
+| H7 signoff check | Outcome |
+| --- | --- |
+| H6 exact RTL regression | 141/141 each, unchanged HDL |
+| ECO insertion | 55/55 dedicated drivers in post-ECO DEF |
+| Post-global-route setup/hold repair | Stopped at RSZ-3009 |
+| Final all-corner setup, hold, slew and capacitance | Unavailable |
+| Routed power-grid check, IR drop and LVS | Pending |
+| Final GDS, precheck and gate-level regression | Did not run |
+
+The H7 post-ECO DEF was independently checked again against the matching SRAM LEF. All four SRAMs retain 19 VPWR and 19 VGND full-height aligned stripes each, with 2.34 µm minimum spacing between opposite rails and no overlap with opposite supply-pin columns. The dedicated routed power-grid check was configured after fill. Its mock connected and disconnected cases passed locally, but the actual run stopped before reaching that step. The gate-level runner passed two smoke cases using the local H6 mapped netlist and independently verified its 141-case XML aggregation. The actual final gate-level netlist was not produced. [Full build logs](https://github.com/anonno-02/tt-protocol-emulator/actions/runs/51309898957/artifacts/17652277979) and local `test/sim_build/v1-h7-signoff/` retain the evidence. The single authorized run was consumed. H7 stays open until the corrected candidate can be qualified.
+
 Row use counts standard cells against the placement rows left after SRAM clearance. Core use includes the physical macro area. The [60% placement target](../src/config.json) is a planning reference. It does not establish that the layout routes or meets timing.
 
 | Budget item | Standard | Adverse |

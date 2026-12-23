@@ -155,8 +155,11 @@ def main():
                 for pin, site in H3_ADDRESS_BUFFER_SITES.items()
             ],
             "RUN_POST_GRT_RESIZER_TIMING": True,
-            # Allow delay repair upstream of the buffer and keep its output as the macro's driver.
-            "RSZ_DONT_TOUCH_RX": r"^eco_buffer_[0-9]+(_net)?$",
+            # Preserve the dedicated output net while allowing hold buffers on
+            # each ECO input. Locking the ECO instances excluded every load of
+            # some shared loader nets and caused RSZ-3009 during H7 hold repair.
+            "RSZ_DONT_TOUCH_RX": r"^eco_buffer_[0-9]+_net$",
+            "GRT_RESIZER_SETUP_BUFFER_REMOVAL": False,
             "MACROS": {MACRO: {
                 "instances": {
                     instance: {"location": position, "orientation": orientations.get(instance, "FS")}
@@ -203,6 +206,7 @@ def main():
             del config["meta"]["substituting_steps"]["+OpenROAD.GlobalRouting"]
             del config["INSERT_ECO_BUFFERS"]
             del config["RSZ_DONT_TOUCH_RX"]
+            del config["GRT_RESIZER_SETUP_BUFFER_REMOVAL"]
     config_path.write_text(json.dumps(config, indent=2) + "\n")
     info = Path("info.yaml")
     text, count = re.subn(r"(?m)^(  clock_hz:\s*)\d+", rf"\g<1>{args.clock * 1_000_000}", info.read_text())
