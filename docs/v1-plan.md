@@ -1,6 +1,6 @@
 # Vicarius V1.0 implementation and competition plan
 
-**Current step — H7 queued.** H6 RTL and global-route feasibility review are complete on published commit `5b1668a`. All 141 RTL cases passed per memory variant. [Four-SRAM physical diagnostic](v1-area-budget.md#h6-physical-feasibility-at-60-mhz) measured 38.53% legal-row occupancy, typical setup +5.105 ns and hold +0.261 ns, and zero overflow. H7 must close 17 measured SRAM input slew violations, review fanout, verify post-extension electrical power-grid connectivity and complete all-corner signoff. Both independent recorder candidates remain preserved. Freeze one qualified hardware target before adding protocol families.
+**Current step — H7 signoff in progress.** H6 RTL and global-route feasibility review are complete on published commit `5b1668a`. All 141 RTL cases passed per memory variant. [Four-SRAM physical diagnostic](v1-area-budget.md#h6-physical-feasibility-at-60-mhz) measured 38.53% legal-row occupancy, typical setup +5.105 ns and hold +0.261 ns, and zero overflow. H7 prepares 55 load-local buffer repairs and a dedicated routed electrical power-grid check. The full 60 MHz four-SRAM signoff will verify the resulting layout, precheck and gate-level test inventory. Both independent recorder candidates remain preserved. Freeze one qualified hardware target before adding protocol families.
 
 [Hardware checkpoints](#hardware-checkpoints) · [Freeze checklist](#freeze-checklist) · [Protocol queue](#protocol-queue) · [Release calendar](#release-calendar) · [Submission checklist](#submission-checklist)
 
@@ -48,7 +48,7 @@ Work in order. Each row is one focused implementation checkpoint. Record the evi
 | H4 | Add the event recorder alone and host readback. | Verify merged tags, long-gap records, timestamps, full and lost flags, readback isolation and offline replay. Save a reproducible event-only candidate and its measured costs. | Complete, event-only candidate preserved |
 | H5 | Verify the waveform recorder alone. Add the host VCD exporter. | Compare against an independent pin monitor. Exercise all trigger sources, dividers 1, 6, 60, 600 and 1,024, early triggers, retriggers, wrap, pre-trigger counts 0, 128 and 255, manual stop and reset. Measure controller area and SRAM routing. | Complete, waveform-only candidate preserved |
 | H6 | Combine the recorders. Select the candidate after the physical feasibility review. | Check simultaneous writes, staggered stops, stale metadata, rollover and full-bank isolation. Compare pins across neither, event-only, waveform-only and dual capture. Save passing and failing examples of the signature experiment. Check four-macro power and 60 MHz global-route STA. | Feasibility review complete; slew, fanout and electrical closure tracked at H7 |
-| H7 | Qualify and freeze one candidate. | Complete every applicable item in the freeze checklist. Record the exact sources, build configuration, evidence and fallback decision. | Queued |
+| H7 | Qualify and freeze one candidate. | Complete every applicable item in the freeze checklist. Record the exact sources, build configuration, evidence and fallback decision. | In progress |
 
 ### Failure and fallback policy
 

@@ -34,6 +34,68 @@ H3_ADDRESS_BUFFER_SITES = {
 }
 
 
+# The H6 60 MHz placement was audited against both global-route DEF snapshots.
+# Include the 17 measured violations and 24 additional slow-corner-margin targets,
+# as well as the 14 earlier repairs. These are absolute tile coordinates.
+H7_BUFFER_SITES = {
+    "engine.imem/A_ADDR[2]": [205.44, 136.08],
+    "engine.imem/A_ADDR[3]": [208.80, 139.86],
+    "engine.imem/A_ADDR[5]": [211.68, 136.08],
+    "engine.imem/A_ADDR[6]": [190.08, 139.86],
+    "engine.imem/A_ADDR[7]": [191.04, 143.64],
+    "engine.imem/A_DIN[10]": [113.76, 136.08],
+    "engine.imem/A_DIN[11]": [124.80, 136.08],
+    "engine.imem/A_DIN[12]": [135.84, 136.08],
+    "engine.imem/A_DIN[13]": [145.92, 136.08],
+    "engine.imem/A_DIN[14]": [158.40, 136.08],
+    "engine.imem/A_DIN[15]": [168.48, 136.08],
+    "engine.imem/A_DIN[16]": [242.40, 136.08],
+    "engine.imem/A_DIN[17]": [253.44, 136.08],
+    "engine.imem/A_DIN[18]": [264.96, 136.08],
+    "engine.imem/A_DIN[19]": [276.00, 136.08],
+    "engine.imem/A_DIN[20]": [289.92, 139.86],
+    "engine.imem/A_DIN[21]": [300.96, 139.86],
+    "engine.imem/A_DIN[22]": [312.00, 139.86],
+    "engine.imem/A_DIN[23]": [323.52, 139.86],
+    "engine.imem/A_DIN[24]": [332.16, 136.08],
+    "engine.imem/A_DIN[25]": [343.68, 136.08],
+    "engine.imem/A_DIN[26]": [354.72, 136.08],
+    "engine.imem/A_DIN[27]": [366.24, 136.08],
+    "engine.imem/A_DIN[28]": [377.28, 136.08],
+    "engine.imem/A_DIN[29]": [388.32, 136.08],
+    "engine.imem/A_DIN[30]": [399.84, 136.08],
+    "engine.imem/A_DIN[31]": [410.88, 136.08],
+    "engine.imem/A_DIN[8]": [89.76, 136.08],
+    "engine.imem/A_DIN[9]": [101.28, 136.08],
+    "engine.imem/A_WEN": [206.88, 147.42],
+    "engine_b.imem/A_DIN[10]": [788.16, 136.08],
+    "engine_b.imem/A_DIN[11]": [799.20, 136.08],
+    "engine_b.imem/A_DIN[12]": [810.24, 136.08],
+    "engine_b.imem/A_DIN[13]": [821.76, 136.08],
+    "engine_b.imem/A_DIN[14]": [832.80, 136.08],
+    "engine_b.imem/A_DIN[15]": [844.32, 136.08],
+    "engine_b.imem/A_DIN[16]": [916.80, 136.08],
+    "engine_b.imem/A_DIN[17]": [927.84, 136.08],
+    "engine_b.imem/A_DIN[18]": [939.36, 136.08],
+    "engine_b.imem/A_DIN[19]": [950.40, 136.08],
+    "engine_b.imem/A_DIN[20]": [961.92, 136.08],
+    "engine_b.imem/A_DIN[21]": [975.36, 139.86],
+    "engine_b.imem/A_DIN[22]": [984.00, 136.08],
+    "engine_b.imem/A_DIN[23]": [995.52, 136.08],
+    "engine_b.imem/A_DIN[24]": [1006.56, 136.08],
+    "engine_b.imem/A_DIN[25]": [1016.64, 136.08],
+    "engine_b.imem/A_DIN[26]": [1029.12, 136.08],
+    "engine_b.imem/A_DIN[27]": [1040.64, 136.08],
+    "engine_b.imem/A_DIN[28]": [1051.68, 136.08],
+    "engine_b.imem/A_DIN[29]": [1062.72, 136.08],
+    "engine_b.imem/A_DIN[30]": [1074.24, 136.08],
+    "engine_b.imem/A_DIN[31]": [1085.28, 136.08],
+    "engine_b.imem/A_DIN[8]": [765.60, 136.08],
+    "engine_b.imem/A_DIN[9]": [775.68, 136.08],
+    "engine_b.imem/A_WEN": [877.92, 136.08],
+}
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--clock", type=int, choices=(20, 48, 60), default=20)
@@ -80,6 +142,7 @@ def main():
             "meta": {"flow": "Classic", "substituting_steps": {
                 "+OpenROAD.GeneratePDN": "Project.ExtendPowerStripes",
                 "+OpenROAD.GlobalRouting": "Odb.InsertECOBuffers",
+                "+OpenROAD.FillInsertion": "Project.CheckPowerGrid",
             }},
             "INSERT_ECO_BUFFERS": [
                 {"target": f"{instance}/{pin}", "buffer": "sg13cmos5l_buf_8",
@@ -129,6 +192,11 @@ def main():
             "PDN_VOFFSET": 6.15,
             "EXTEND_STRIPES_SRAM_ARRAY_EVERY_OTHER": True,
         })
+        if not (args.event_only or args.waveform_only or args.without_event):
+            config["INSERT_ECO_BUFFERS"] = [
+                {"target": target, "buffer": "sg13cmos5l_buf_8", "placement": site}
+                for target, site in H7_BUFFER_SITES.items()
+            ]
         if args.global_route:
             # New dual-engine placements can occupy the provisional H2 sites.
             # Measure SRAM drive, congestion and legal rows before fixing them.

@@ -53,3 +53,10 @@ COCOTB_TEST_MODULES = test,test_waveform,test_dual_trace
 
 # include cocotb's make rules to take care of the simulator setup
 include $(shell cocotb-config --makefiles)/Makefile.sim
+
+ifeq ($(GATES)-$(VICARIUS_SHARDED_GL),yes-1)
+.DEFAULT_GOAL := gate-regression
+.PHONY: gate-regression
+gate-regression:
+	python run_gate_regression.py
+endif

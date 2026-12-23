@@ -24,17 +24,4 @@ if {[info exists ::env(STEP_ID)] &&
     puts "%OL_END_REPORT"
 }
 
-# Check the actual grid after the reference stripe extension and placement,
-# instead of interpreting GeneratePDN's pre-extension connectivity warnings.
-if {[info exists ::env(STEP_ID)] && $::env(STEP_ID) eq "OpenROAD.STAMidPNR-3" &&
-    [llength [info commands check_power_grid]] &&
-    [llength [get_cells -quiet engine.imem]]} {
-    foreach net {VPWR VGND} {
-        set errors "$::env(STEP_DIR)/post-extension-$net-grid-errors.rpt"
-        set result [catch {check_power_grid -net $net -error_file $errors} message]
-        puts "%OL_CREATE_REPORT post-extension-$net-grid-check.rpt"
-        puts "Post-extension power grid $net return code: $result"
-        puts $message
-        puts "%OL_END_REPORT"
-    }
-}
+# Electrical connectivity is checked by Project.CheckPowerGrid on the routed ODB.

@@ -121,6 +121,8 @@ jobs:
     if: github.event.inputs.flow != 'global-route'
     needs: gds
     runs-on: ubuntu-26.04
+    env:
+      VICARIUS_SHARDED_GL: '1'
     steps:
       - name: checkout repo
         uses: actions/checkout@v7
@@ -129,6 +131,20 @@ jobs:
 
       - name: GL test
         uses: TinyTapeout/tt-gds-action/gl_test@ttihp27a
+
+      - name: Save gate-level shard reports
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: gatelevel_shard_reports
+          path: |
+            test/sim_build/gl-shards/inventory.json
+            test/sim_build/gl-shards/shard-*/run.log
+            test/sim_build/gl-shards/shard-*/results.xml
+            test/sim_build/gl-shards/shard-*/*.csv
+            test/sim_build/gl-shards/shard-*/*.hex
+            test/sim_build/gl-shards/shard-*/*.vcd
+            test/sim_build/gl-shards/shard-*/output/*
 
   viewer:
     if: github.event.inputs.flow != 'global-route' && github.ref == 'refs/heads/main'
