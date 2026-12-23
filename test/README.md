@@ -11,7 +11,7 @@
 | Assembler and host frame validation | 9/9 passed |
 | V1.0 study and trace decoder tests | 16/16 passed |
 | V0.5 frozen SRAM layout at 60 MHz | GDS and precheck passed; see [corner results](#framed-buffered-rtl-freeze-at-60-mhz) |
-| V1.0 H3 global-route physical review | Typical setup and hold pass; zero global-route overflow; four SRAM input slew violations identified. [Measured results](../docs/v1-area-budget.md#h3-physical-feasibility-at-60-mhz) |
+| V1.0 H6 global-route physical review | Four SRAMs; typical setup +5.105 ns and hold +0.261 ns; zero overflow; 17 instruction SRAM input slew violations. [Measured results](../docs/v1-area-budget.md#h6-physical-feasibility-at-60-mhz) |
 | [GitHub gate-level regression at `16634b5`](https://github.com/anonno-02/tt-protocol-emulator/actions/runs/50525945731/job/155907425882) | 87/87 passed |
 | Standalone JTAG clock sweep | Passed with each instruction memory |
 | Targeted Classic CAN transmission, reception, on-chip framing and active transactions | 10/10 passed with each instruction memory |
@@ -51,7 +51,7 @@ Each capture contains 256 waveform samples at divider 60. The live and replayed 
 
 Generate the upload with `python test/dual_program.py --reactive --record-both`. Run `python test/run_rtl.py` for the complete combined suite, or set `COCOTB_TEST_FILTER=test_h6_` to select the five new tests. Add `--sram-model-dir test/sim_build` for the SRAM model. The results include `dual_pass_event.hex`, `dual_pass_event.csv`, `dual_pass_wave.hex`, `dual_pass_wave.vcd` and equivalent early-request files. The event and waveform decoders retain a common absolute epoch.
 
-The [mapped H6 area](../docs/v1-area-budget.md#h6-mapped-dual-recorder-candidate) is 256,138.73 µm² of standard cells and four SRAMs. The 60 MHz global-route physical diagnostic follows the complete regression.
+The [mapped H6 area](../docs/v1-area-budget.md#h6-mapped-dual-recorder-candidate) is 256,138.73 µm² of standard cells and four SRAMs. The single [60 MHz four-SRAM diagnostic](https://github.com/anonno-02/tt-protocol-emulator/actions/runs/51262373569) passed the global-route flow, with 38.53% legal-row occupancy and positive typical setup and hold slack. [Physical review](../docs/v1-area-budget.md#h6-physical-feasibility-at-60-mhz) records the slew, fanout and grid checks still required for H7.
 
 ### V1.0 H5 verification
 

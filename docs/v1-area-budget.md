@@ -244,7 +244,7 @@ The H6 default build contains two private instruction stores and both independen
 | SRAM macros | 2 | 3 | 3 | 4 |
 | Macro footprint (µm²) | 98,977 | 148,465.5 | 148,465.5 | 197,954 |
 
-The H6 increment is 41,719.56 µm² of mapped standard cells (19.46% over H3). Sharing the loader and timestamp keeps the combined measurement about 4,049 µm² below the additive H4/H5 projection. The event and waveform controller modules retain their H4/H5 mapped areas. Based on the H3 placed cell area and the 1.47 increment allowance, the estimated routed cell area is 368,421 µm² and row occupancy is 38.3%. The actual four-macro diagnostic will replace this estimate.
+The H6 increment is 41,719.56 µm² of mapped standard cells (19.46% over H3). Sharing the loader and timestamp keeps the combined measurement about 4,049 µm² below the additive H4/H5 projection. The event and waveform controller modules retain their H4/H5 mapped areas. Based on the H3 placed cell area and the 1.47 increment allowance, the estimated routed cell area is 368,421 µm² and row occupancy is 38.3%. The measured diagnostic below confirms a slightly higher 38.5% row occupancy.
 
 | Instance | Origin (µm) | Orientation |
 | --- | --- | --- |
@@ -254,6 +254,39 @@ The H6 increment is 41,719.56 µm² of mapped standard cells (19.46% over H3). S
 | Waveform SRAM | (1217.28, 529.20) | N |
 
 The macro footprints fit inside the actual H3 core without overlap, on the cell-site grid and the same Metal4 stripe phase. The two trace SRAMs share x columns with opposite vertical orientations, so their signal edges face the channel and their power columns align. The reference stripe extension explicitly supports stacked SRAMs on common columns. The local configuration check confirms four power connections and 176 distinct slew report targets. The physically measured H3 buffer sites require renewed legality and slew checks in the new placement. Synthesis and configuration evidence is in `test/sim_build/v1-h6-synth/`.
+
+### H6 physical feasibility at 60 MHz
+
+[Global-route diagnostic 51262373569](https://github.com/anonno-02/tt-protocol-emulator/actions/runs/51262373569) used commit `5b1668a7e84ee3077641b9e06f7002accf20d03e`, LibreLane 3.1.0.dev4, IHP CMOS5L PDK `89d42ee6d2fd9b50b86a1aada6fee6673c3e6008` and a 16.6667 ns period. The single run completed successfully in 5 min 25 s. It stopped after global-routing STA and excluded the fixed-site ECO buffers.
+
+| Measured result | H3 two SRAMs | H6 four SRAMs |
+| --- | ---: | ---: |
+| Placed standard-cell area | 307,093 µm² | 374,991 µm² |
+| SRAM macro area | 98,977 µm² | 197,954 µm² |
+| Total instance area | 406,070 µm² | 572,945 µm² |
+| Occupancy of actual legal rows | 28.1% | 38.53% |
+| Typical setup worst slack | +5.34124 ns | +5.10465 ns |
+| Typical hold worst slack | +0.28143 ns | +0.26077 ns |
+| Typical setup/hold TNS | 0 / 0 ns | 0 / 0 ns |
+| Final global-route overflow | 0 | 0 |
+| Typical maximum-slew violations | 4 | 17 |
+
+The four SRAMs occupied their specified origins and orientations. Actual legal-row area is 973,334.88 µm². Total instance area uses 46.76% of the 1,225,260 µm² die. Final routing demand is 27.73%, with zero overflow and zero placement violations. The standard-cell increase over H3 after global routing is 67,898 µm² (22.11%). Fast and slow metrics in the accumulated flow state are inherited from pre-placement analysis; the final global-routing report covers only the typical corner.
+
+| SRAM | Worst measured input slew | Violations above 0.476 ns |
+| --- | ---: | ---: |
+| Engine A | 0.567979 ns, DIN[24] | 9 |
+| Engine B | 0.562622 ns, DIN[24] | 8 |
+| Event recorder | 0.263610 ns, DIN[6] | 0 |
+| Waveform recorder | 0.289641 ns, DIN[28] | 0 |
+
+All 176 SRAM inputs were reported. The violating pins are DIN[10,11,13,14,15,17,18,19,24] on A and DIN[10,11,13,14,15,17,18,24] on B. The typical report finds zero maximum-capacitance violations and 176 fanout violations (172 clock-leaf outputs and four other drivers). H7 must review those fanout findings, close slew and confirm all-corner timing.
+
+The offline DEF/LEF audit confirms 19 correctly aligned VPWR and 19 VGND stripes per SRAM, coverage of VDD, VDDARRAY and VSS, and 2.34 µm minimum opposite-rail separation. The reference stripe-extension step completed, including the stacked recorder SRAMs. Pre-extension power-grid warnings remain. The attempted final electrical grid report was absent from the diagnostic artifact, so post-extension electrical connectivity, IR drop and LVS remain open. A dedicated post-extension grid check in the physical flow is needed at H7.
+
+Both actual global-route placement snapshots were audited against the matching PDK cell LEF. Nine of the fourteen earlier fixed-buffer sites remain legal and five require relocation. All 17 newly identified slew targets have provisional legal, non-overlapping buffer sites. The 31 proposed placements are recorded in the local `test/sim_build/v1-h6-regression/provisional-eco-sites.json`; these have not been inserted or physically rechecked. H7 should apply the measured repairs, recheck sites after the resulting placement, and prove slew closure. The full report archive and independent XML regression summaries are in `test/sim_build/v1-h6-regression/`. No full GDS, precheck or gate-level run was part of H6.
+
+The dual-recorder architecture remains the preferred H7 candidate based on area, nominal slack and routing feasibility. The separately preserved event-only candidate is available if the final four-macro signoff cannot qualify.
 
 Row use counts standard cells against the placement rows left after SRAM clearance. Core use includes the physical macro area. The [60% placement target](../src/config.json) is a planning reference. It does not establish that the layout routes or meets timing.
 
@@ -267,7 +300,7 @@ Row use counts standard cells against the placement rows left after SRAM clearan
 | Row reservation per SRAM, including clearance | 66,000 µm² | 72,000 µm² |
 | Additional growth on standard cells | 15% | 20% |
 
-The table below retains the initial V0.5-based comparison. H3 has a measured global-route result and H4 has a mapped standard-cell result; future recorder and final routed costs remain estimates. Both monitors together need 208 bits for two pairs of 16-bit masks, two pairs of 24-bit limits and two 24-bit counters, before staging and status. At 48.9888 µm² per `dfrbpq_1` those flops alone cost about 10,190 µm².
+The table below retains the initial V0.5-based comparison. H3 and H6 have measured global-route results; H4 and H5 have independent mapped standard-cell results. Final detailed-route costs remain estimates. Both monitors together need 208 bits for two pairs of 16-bit masks, two pairs of 24-bit limits and two 24-bit counters, before staging and status. At 48.9888 µm² per `dfrbpq_1` those flops alone cost about 10,190 µm².
 
 **Why the waveform allowance increased.** The earlier equal-controller estimate charged 10,000 µm² per bank. A triggered ring also needs sample staging, trigger control, pointers, divider and metadata. As a sizing proxy, allow 192 enabled bits (one `dfrbpq_1` and one `mux2_1` per bit) plus 512 `and2_1` gate equivalents. The local slow library gives `192 × (48.9888 + 18.144) + 512 × 9.072 = 17,534 µm²` rounded. Applying the V0.5 routing factor of 1.47 gives about 25,776 µm², rounded up to 26,000 µm². The adverse case allows 40,000 µm². Replace these proxies with module-level synthesis before committing the floorplan.
 

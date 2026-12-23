@@ -57,7 +57,7 @@ In Windows PowerShell, replace `> FILE` with `| Set-Content -Encoding ascii FILE
 | Check | Status |
 | --- | --- |
 | V1.0 H6 RTL and tools | **141/141** RTL tests passed per memory variant on the combined four-bank build, including all 114 V0.5 cases. **9/9** assembler and host tests and **16/16** study and trace decoder tests passed. [H6 verification](test/README.md#v10-h6-verification) · [Dual-recorder area](docs/v1-area-budget.md#h6-mapped-dual-recorder-candidate) |
-| V1.0 H3 physical feasibility | Typical setup/hold +5.341/+0.281 ns, zero routing overflow, four SRAM input slew violations identified. [H3 diagnostic](docs/v1-area-budget.md#h3-physical-feasibility-at-60-mhz) |
+| V1.0 H6 physical feasibility | Four SRAMs, 38.53% legal-row occupancy, typical setup/hold +5.105/+0.261 ns, zero routing overflow. Seventeen instruction SRAM slew violations and final electrical grid verification remain open for H7. [H6 diagnostic](docs/v1-area-budget.md#h6-physical-feasibility-at-60-mhz) |
 | V0.5 RTL freeze | Commit `9b23dc76` generated GDS and passed Tiny Tapeout precheck at 60 MHz. Setup, hold, and maximum slew passed at all three corners. [Corner results, remaining warnings and source hashes](test/README.md#framed-buffered-rtl-freeze-at-60-mhz) |
 | Gate-level simulation | All 87 tests at `16634b5` passed on the frozen SRAM netlist. The 27 newer JTAG, CAN, 1-Wire and DHT tests have local RTL results. [GitHub gate-level job](https://github.com/anonno-02/tt-protocol-emulator/actions/runs/50525945731/job/155907425882) |
 | Datasheet and layout viewer | GitHub Actions builds the PDF and deploys the layout viewer from a full `main` build. [Workflow details](test/README.md#layout-and-gate-level-checks) |
