@@ -1,11 +1,13 @@
 import pytest
 import importlib.util
+import sys
+from types import SimpleNamespace
 from pathlib import Path
 
 from assembler import Assembler
 from uart_program import (
     HALT, branch_byte, branch_eq, drive, jump, print_upload, upload_nibbles,
-    dual_upload_nibbles, timed_dual_upload_nibbles,
+    dual_upload_nibbles, event_upload_nibbles, timed_dual_upload_nibbles,
 )
 
 
@@ -128,3 +130,74 @@ def test_board_loader_frame_validation(tmp_path):
         timed_dual_upload_nibbles(a, b, mode=1, rules=((1, 2, 2, 1), None))
     with pytest.raises(ValueError, match="Feedback"):
         timed_dual_upload_nibbles(a, b, mode=1, rules=(None, None), feedback=(0, 1))
+
+
+    for frame in (event_upload_nibbles(a, mode=0, enable=False, data_a=b"\xA5"),
+                  event_upload_nibbles(a, b, mode=1, rules=((1, 0x100, 0, 3), None),
+                                       feedback=(0, 1))):
+        assert frame[:3] == [0, 0, 5]
+        upload.write_text(" ".join(f"{n:X}" for n in frame))
+        assert loader._read_frame(upload) == frame
+        for malformed in (frame[:-1], frame[:3] + [2] + frame[4:],
+                          frame[:4] + [3] + frame[5:], frame + [0]):
+            upload.write_text(" ".join(f"{n:X}" for n in malformed))
+            with pytest.raises(ValueError):
+                loader._read_frame(upload)
+    with pytest.raises(ValueError, match="Single-engine"):
+        event_upload_nibbles(a, b)
+    with pytest.raises(ValueError, match="Split mode"):
+        event_upload_nibbles(a, mode=1)
+
+
+def test_board_event_readback(tmp_path, monkeypatch):
+    path = Path(__file__).resolve().parents[1] / "examples" / "demoboard_loader.py"
+    spec = importlib.util.spec_from_file_location("demoboard_loader", path)
+    loader = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(loader)
+    words = [0x00020101, 100, 0x00010001, 0x00200100]
+    nibbles = [(word >> shift) & 15 for word in words for shift in range(0, 32, 4)]
+
+    class Board:
+        def __init__(self):
+            design = object()
+            self.shuttle = SimpleNamespace(enabled=design, **{loader.PROJECT: design})
+            self.uo_out = SimpleNamespace(value=1)
+            self.request = 1  # The upload may finish with either request polarity.
+            self.commands = []
+            self.cursor = 0
+            self.stopped = False
+
+        @property
+        def ui_in(self):
+            return self.request << 4
+
+        @ui_in.setter
+        def ui_in(self, value):
+            request, cmd = (value >> 4) & 1, value & 15
+            if request == self.request:
+                return
+            self.request = request
+            self.commands.append(cmd)
+            reply = 0
+            if cmd == 0xB:
+                self.stopped = True
+            elif cmd == 0xC:
+                assert self.stopped
+                self.cursor = 1
+                reply = nibbles[0]
+            elif cmd == 0xD:
+                reply = nibbles[self.cursor]
+                self.cursor += 1
+            self.uo_out.value = (reply << 1) | request
+
+    board = Board()
+    monkeypatch.setitem(sys.modules, "ttboard.demoboard",
+                        SimpleNamespace(DemoBoard=SimpleNamespace(get=lambda: board)))
+    monkeypatch.setattr(loader.time, "sleep_us", lambda _: None, raising=False)
+    monkeypatch.setattr(loader.time, "ticks_us", lambda: 0, raising=False)
+    monkeypatch.setattr(loader.time, "ticks_add", lambda a, b: a + b, raising=False)
+    monkeypatch.setattr(loader.time, "ticks_diff", lambda a, b: a - b, raising=False)
+    output = tmp_path / "events.hex"
+    assert loader.read_event_capture(output) == 2
+    assert [int(word, 16) for word in output.read_text().split()] == words
+    assert board.commands == [0xB, 0xC] + [0xD] * 31 + [0xE]

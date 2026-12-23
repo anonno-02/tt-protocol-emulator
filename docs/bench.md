@@ -2,7 +2,7 @@
 
 [Project overview](../README.md) · [Instruction reference](isa.md) · [Verification](../test/README.md) · [USB simulation guide](usb.md) · [Ethernet simulation guide](ethernet.md) · [CAN simulation guide](can.md)
 
-These individual demos run on Vicarius V0.5 and have been verified in digital simulation. Physical board and Arduino bench checks are pending. The included MicroPython loader defaults older uploads to 20 MHz and V1.0 dual images to 60 MHz, with an explicit clock selection available. The 60 MHz JTAG, SWD, CAN, 1-Wire, DHT, hardware-burst SPI, buffered USB and Ethernet results use a separate simulation clock.
+These individual demos run on Vicarius V0.5 and have been verified in digital simulation. Physical board and Arduino bench checks are pending. The included MicroPython loader defaults older uploads to 20 MHz and V1.0 version 3–5 images to 60 MHz, with an explicit clock selection available. The 60 MHz JTAG, SWD, CAN, 1-Wire, DHT, hardware-burst SPI, buffered USB and Ethernet results use a separate simulation clock.
 
 ### V1.0 H2 concurrent SPI and DHT22
 
@@ -32,6 +32,34 @@ python test/dual_program.py --reactive | Set-Content -Encoding ascii reactive.ni
 ```
 
 Version 4 uses the same pins and payloads as the H2 fixture. SPI starts immediately at launch. A successful reply marks the start of rule 1. DHT qualification after the host releases its 800 µs start pulse marks the stop. A gap of 1–2 ms passes, and B sends the 40-bit response. Early, late or unmatched SPI transactions suppress the response. Rule 2 measures the 29–31 µs interval from qualification to sensor preamble, so suppressed responses produce a timeout. The fixture handles one qualified request per upload. [Rule semantics](isa.md#v10-programmable-timing-rules-h3)
+
+### V1.0 H4 recorded timing-dependent response
+
+Generate the version-5 signature experiment.
+
+```powershell
+python test/dual_program.py --reactive --record-events | Set-Content -Encoding ascii reactive_events.nibbles
+```
+
+The protocol wiring and timing rules match the H3 fixture. The chip records both engine tag bytes in a private 256-word bank. After the response or timeout, the host sends STOP and reads the frozen bank over the existing loader pins.
+
+On a compatible future V1.0 demo board, copy `examples/demoboard_loader.py` and the upload onto the board. The MicroPython commands are:
+
+```python
+from demoboard_loader import load_vicarius, read_event_capture
+load_vicarius("reactive_events.nibbles")
+# Perform the SPI exchange and DHT host request before the next command.
+count = read_event_capture("events.hex")
+print(count)
+```
+
+Copy the hexadecimal capture file back to the computer, then export the event timestamps and replay both windows.
+
+```powershell
+python tools/event_capture.py events.hex --csv events.csv --rule 0x1 0x100 60000 120000 --rule 0x100 0x200 1740 1860
+```
+
+The decoder reports full, lost and timestamp-range flags. A lost record bounds replay to the retained prefix. The board routine awaits physical verification. The cocotb fixture verifies the same nibble readback, passing and early-request cases, including the suppressed preamble timeout. See the [event capture format](isa.md#v10-event-capture-h4).
 
 ## Generate an upload file
 

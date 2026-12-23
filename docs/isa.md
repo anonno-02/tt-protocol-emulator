@@ -50,7 +50,7 @@ words = program.assemble(markers={"output_started": 0x81})
 print_upload(words, marked=True)
 ```
 
-The explicit `marked=True` selects version 2 even when all masks are zero. The existing encoders still accept 24-bit instructions. A marker belongs to a committed instruction, and the engine registers the mask on the execution edge. A timed drive emits on its first clock. A wait, shift or accepted burst emits on completion. A self-jump emits once on each executed clock. HALT, invalid instructions, rejected burst requests, reset and stalls produce zero. In H1, `ui_in[5]` selects the low (0) or high (1) nibble of the current registered mask on `uo_out[4:1]`. For adjacent committed instructions the output can be nonzero on consecutive clocks. Sample once per clock. This temporary pin interface supports observable RTL and future gate-level checks. The final trace readout interface is planned separately.
+The explicit `marked=True` selects version 2 even when all masks are zero. The existing encoders still accept 24-bit instructions. A marker belongs to a committed instruction, and the engine registers the mask on the execution edge. A timed drive emits on its first clock. A wait, shift or accepted burst emits on completion. A self-jump emits once on each executed clock. HALT, invalid instructions, rejected burst requests, reset and stalls produce zero. In H1, `ui_in[5]` selects the low (0) or high (1) nibble of the current registered mask on `uo_out[4:1]`. For adjacent committed instructions the output can be nonzero on consecutive clocks. Sample once per clock. This temporary pin interface supports observable RTL and future gate-level checks. H4 adds an event readout mode using the same output nibble.
 
 ### V1.0 dual images (H2)
 
@@ -100,6 +100,58 @@ A start and stop on the same commit edge measure zero clocks. The rule accepts o
 In split mode with feedback selected, the chosen two-bit status appears on local inputs 7–6, bypassing the external pin synchronizers for those reserved virtual inputs. The physical outputs remain governed by the allocation. At the H3 observation interface, `ui_in[6]` selects rule 1 or rule 2. `uo_out[6:5]` carries its status and `uo_out[7]` its sticky overlap. The marker nibble and loader ACK retain their H2 meanings.
 
 Use `timed_dual_upload_nibbles(..., rules=((start, stop, min, max), None), feedback=(0, 1), mode=1)` for one active rule observed by B. The two image arguments, data and pin declarations match version 3. Legacy and version 1–3 frames leave the rules disabled and preserve previous input behavior.
+
+### V1.0 event capture (H4)
+
+Version 5 adds a recorder configuration nibble to version 4 and allows a single marked engine as well as either split allocation.
+
+| Field | Nibbles |
+| --- | --- |
+| Prefix | `0 0 5` |
+| Event recorder configuration | One nibble, `0` disabled or `1` enabled |
+| Pin mode | `0` (8+0), `1` (6+2), `2` (4+4) |
+| Feedback selectors | Same as version 4, both zero in 8+0 mode |
+| Timing rules | 40 nibbles, same as version 4 |
+| Program images | One version-2 image body in 8+0 mode, two in split modes |
+
+Use `event_upload_nibbles(program_a, program_b, mode=1, rules=..., feedback=...)` from [uart_program.py](../test/uart_program.py). In 8+0 mode omit program B. Legacy and version 1–4 uploads leave event capture disabled. A hardware study built with `VICARIUS_NO_EVENT_RECORDER` excludes the event SRAM and rejects version 5.
+
+**Capture format.** Launch is source cycle zero. Markers emitted on source edge E are sampled on E+1 and recorded with timestamp E relative to launch. At most one 32-bit word is appended per source cycle, merging both tag bytes.
+
+| Bits | Meaning |
+| --- | --- |
+| 31–16 | Unsigned elapsed cycles since launch or the previous record |
+| 15–8 | Lane B marker mask |
+| 7–0 | Lane A marker mask |
+
+After 65,535 quiet cycles, append `FFFF0000`. A nonzero event at the same boundary takes that slot. At 256 records the bank becomes full and preserves all existing words. An additional event or due empty extension sets the sticky lost flag. The capture clock runs until an explicit stop or source cycle `FFFFFFFF`, when the range flag is set. Stop includes the source edge preceding the accepted stop command. The protocol engines run independently throughout capture, overflow and readback.
+
+#### Event host readout
+
+After a valid version-5 launch, send these commands over the existing request/ACK handshake. Keep data and request stable until ACK matches. The recorder delays ACK until the requested nibble is ready, including synchronous SRAM reads.
+
+| Command | Meaning |
+| --- | --- |
+| `B` | Freeze the event capture. Protocol execution continues. Repeated stop is harmless. |
+| `C` | Start or restart a read stream and return its first header nibble. If capture is active, return zero and an empty stream. |
+| `D` | Advance to the next nibble, returning zero beyond the end of a stream. |
+| `E` | End read mode and restore live marker observation. |
+
+The response uses `uo_out[4:1]`. ACK remains on bit 0 and rule status and overlap remain on bits 7–5. The host reads nibbles least significant first, eight per word. Read the first nibble with `C`, then use `D` for the rest. The first two words are metadata, followed by exactly the valid count of chronological event records.
+
+| Header word | Bits | Meaning |
+| --- | --- | --- |
+| 0 | 7–0 | Readout format identifier, `1` |
+| 0 | 8 | Capture enabled |
+| 0 | 9 | Full (256 records retained) |
+| 0 | 10 | Lost record |
+| 0 | 11 | Timestamp range exhausted |
+| 0 | 15–12 | Reserved zero |
+| 0 | 24–16 | Valid record count, 0–256 |
+| 0 | 31–25 | Reserved zero |
+| 1 | 31–0 | Last source cycle included in capture (zero if disabled) |
+
+Reset invalidates the entire bank by clearing its count and flags. The host can reread a frozen bank from address zero. A new capture requires reset and another upload. Full without lost describes a complete interval through the end cycle. With lost set, offline replay is limited to the last retained record's source cycle. The [host decoder](../tools/event_capture.py) validates the header, exports timestamped CSV and replays timing windows.
 
 ## Instruction set
 

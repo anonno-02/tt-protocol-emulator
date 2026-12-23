@@ -16,6 +16,10 @@ module vicarius_loader (
     output reg         bank_b,
     output reg  [159:0] rule_config,
     output reg  [3:0] feedback_select,
+    output reg         event_enable,
+    output wire        trace_cmd_valid,
+    output wire [3:0]  trace_cmd,
+    input  wire        trace_cmd_ready,
     output reg         extended,
     output reg         run
 );
@@ -31,7 +35,8 @@ module vicarius_loader (
                      DUAL_MODE        = 4'd9,
                      FEEDBACK_SELECT  = 4'd10,
                      RULE_CONFIG      = 4'd11,
-                     RULE_CHECK       = 4'd12;
+                     RULE_CHECK       = 4'd12,
+                     TRACE_CONFIG     = 4'd13;
 
     reg [3:0] state;
     reg req_meta, req_sync;
@@ -41,12 +46,15 @@ module vicarius_loader (
     reg [27:0] word_shift;
     reg marked_words;
     reg has_rules;
+    reg has_trace, launched;
     reg [5:0] config_nibble;
     reg [6:0] data_length;
 
     // The host holds the nibble until acknowledgment. The request synchronizer
     // gives the registered data a full cycle to settle before it is consumed.
     wire received = req_sync != ack;
+    assign trace_cmd_valid = rst_n && received && state == LOCKED && has_trace && launched;
+    assign trace_cmd = sampled_data;
     wire [7:0] requested_length = {sampled_data, length_low};
     wire [8:0] current_length = bank_b ? program_length_b : program_length;
     wire rule_a_enabled = (|rule_config[15:0]) && (|rule_config[31:16]);
@@ -83,6 +91,9 @@ module vicarius_loader (
             pin_mode       <= 2'd0;
             bank_b         <= 1'b0;
             has_rules      <= 1'b0;
+            has_trace      <= 1'b0;
+            launched       <= 1'b0;
+            event_enable   <= 1'b0;
             config_nibble  <= 6'd0;
             rule_config    <= 160'd0;
             feedback_select <= 4'd0;
@@ -102,7 +113,7 @@ module vicarius_loader (
                 else
                     state <= LOCKED;
             end
-            if (received) begin
+            if (received && (!trace_cmd_valid || trace_cmd_ready)) begin
                 ack <= req_sync;
                 case (state)
                     LENGTH_LOW: begin
@@ -130,17 +141,30 @@ module vicarius_loader (
                             extended <= 1'b1;
                             marked_words <= sampled_data == 4'd2;
                             state <= LENGTH_LOW;
-                        end else if (sampled_data == 4'd3 || sampled_data == 4'd4) begin
+                        end else if (sampled_data == 4'd3 || sampled_data == 4'd4 || sampled_data == 4'd5) begin
                             extended <= 1'b1;
                             marked_words <= 1'b1;
-                            has_rules <= sampled_data == 4'd4;
-                            state <= DUAL_MODE;
+                            has_rules <= sampled_data != 4'd3;
+                            has_trace <= sampled_data == 4'd5;
+                            state <= sampled_data == 4'd5 ? TRACE_CONFIG : DUAL_MODE;
                         end else begin
                             state <= LOCKED;
                         end
                     end
+                    TRACE_CONFIG: begin
+`ifdef VICARIUS_NO_EVENT_RECORDER
+                        state <= LOCKED;
+`else
+                        if (sampled_data <= 4'd1) begin
+                            event_enable <= sampled_data[0];
+                            state <= DUAL_MODE;
+                        end else
+                            state <= LOCKED;
+`endif
+                    end
                     DUAL_MODE: begin
-                        if (sampled_data == 4'd1 || sampled_data == 4'd2) begin
+                        if (sampled_data == 4'd1 || sampled_data == 4'd2 ||
+                            (has_trace && sampled_data == 4'd0)) begin
                             pin_mode <= sampled_data[1:0];
                             state <= has_rules ? FEEDBACK_SELECT : LENGTH_LOW;
                         end else begin
@@ -148,7 +172,8 @@ module vicarius_loader (
                         end
                     end
                     FEEDBACK_SELECT: begin
-                        if (sampled_data[1:0] != 2'd3 && sampled_data[3:2] != 2'd3) begin
+                        if (sampled_data[1:0] != 2'd3 && sampled_data[3:2] != 2'd3 &&
+                            (pin_mode != 0 || sampled_data == 0)) begin
                             feedback_select <= sampled_data;
                             config_nibble <= 6'd0;
                             state <= RULE_CONFIG;
@@ -188,6 +213,7 @@ module vicarius_loader (
                             end else begin
                                 // Both banks are complete. One launch edge for both engines.
                                 run <= 1'b1;
+                                launched <= 1'b1;
                                 state <= LOCKED;
                             end
                         end else if (!extended && sampled_data == 4'hB && data_length == 0) begin

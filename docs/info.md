@@ -1,12 +1,12 @@
 ## How it works
 
-Vicarius is a programmable digital I/O engine for Tiny Tapeout. The V1.0 H3 branch has two independent engines, each with 256 uploaded 24-bit instructions, eight event bits per word and 64 writable packet bytes. A shared nibble loader supports legacy images and two-image launch. Two programmable timing windows measure marked operations across the engines and deliver registered feedback. Programs can sample or update allocated pins, wait for edges, and run buffered transfers. V1.0 physical qualification is pending. The frozen V0.5 RTL passed the 60 MHz SRAM build and precheck.
+Vicarius is a programmable digital I/O engine for Tiny Tapeout. The V1.0 H4 branch has two independent engines, each with 256 uploaded 24-bit instructions, eight event bits per word and 64 writable packet bytes. A shared nibble loader supports legacy images and two-image launch. Two programmable timing windows measure marked operations across the engines and deliver registered feedback. An independent 256-word event SRAM records merged markers with cycle timestamps and reports full, lost and timestamp-range conditions. The host stops and reads capture using the shared loader handshake. Programs can sample or update allocated pins, wait for edges, and run buffered transfers. V1.0 physical qualification is pending. The frozen V0.5 RTL passed the 60 MHz SRAM build and precheck.
 
 | Interface | Pins | Purpose |
 | --- | --- | --- |
 | Loader data | `ui_in[3:0]` | One nibble per request |
 | Loader handshake | `ui_in[4]`, `uo_out[0]` | Request and acknowledgment |
-| Event observation | `ui_in[6:5]`, `uo_out[4:1]` | Select marker nibble (bit 5) and engine (bit 6) |
+| Event observation and readback | `ui_in[6:5]`, `uo_out[4:1]` | Live marker selection or returned event-capture nibble in read mode |
 | Rule observation | `ui_in[6]`, `uo_out[7:5]` | Select rule, read overlap and two-bit verdict |
 | Protocol pins | `uio[7:0]` | Programmable inputs, outputs, and open-drain signals |
 

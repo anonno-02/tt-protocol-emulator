@@ -40,17 +40,27 @@ def main():
     parser.add_argument("--memory", choices=("flops", "sram"), default="flops")
     parser.add_argument("--global-route", action="store_true",
                         help="Measure the actual placement before inserting fixed-site ECO buffers")
+    parser.add_argument("--without-event", action="store_true",
+                        help="Exclude the event recorder for an independent hardware study")
     args = parser.parse_args()
     config_path = Path("src/config.json")
     config = json.loads(config_path.read_text())
     config["CLOCK_PERIOD"] = 1000 / args.clock
+    defines = ["VICARIUS_NO_EVENT_RECORDER"] if args.without_event else []
+    if defines:
+        config["VERILOG_DEFINES"] = defines
 
     if args.memory == "sram":
         for name in ("librelane_plugin_sram_pdn.py", "odb_stripes.py", "src/pdn_cfg.tcl"):
             urlretrieve(f"{EXAMPLE}/{name}", name)
         base = "pdk_dir::libs.ref/sg13cmos5l_sram"
+        positions = {instance: [round(3.36 + offset, 2), 3.78]
+                     for instance, offset in SRAM_X_OFFSETS.items()}
+        # 27 stripe pitches from lane A, on the same legal row/site grid.
+        if not args.without_event:
+            positions["event_recorder.memory"] = [1217.28, 3.78]
         config.update({
-            "VERILOG_DEFINES": ["VICARIUS_INSTRUCTION_SRAM"],
+            "VERILOG_DEFINES": ["VICARIUS_INSTRUCTION_SRAM", *defines],
             "meta": {"flow": "Classic", "substituting_steps": {
                 "+OpenROAD.GeneratePDN": "Project.ExtendPowerStripes",
                 "+OpenROAD.GlobalRouting": "Odb.InsertECOBuffers",
@@ -70,8 +80,8 @@ def main():
             "RSZ_DONT_TOUCH_RX": r"^eco_buffer_[0-9]+(_net)?$",
             "MACROS": {MACRO: {
                 "instances": {
-                    instance: {"location": [round(3.36 + offset, 2), 3.78], "orientation": "FS"}
-                    for instance, offset in SRAM_X_OFFSETS.items()
+                    instance: {"location": position, "orientation": "FS"}
+                    for instance, position in positions.items()
                 },
                 "gds": [f"{base}/gds/{MACRO}.gds"],
                 "lef": [f"{base}/lef/{MACRO}.lef"],
@@ -87,7 +97,7 @@ def main():
             "STA_EXTRA_CORNER_TCL_FILE": "dir::sram_input_slew.tcl",
             "PDN_MACRO_CONNECTIONS": [
                 rf"{re.escape(instance)} VPWR VGND ^VDD(ARRAY)?!$ ^VSS!$"
-                for instance in SRAM_X_OFFSETS
+                for instance in positions
             ],
             # Follow the example's stripe geometry. The custom step connects
             # macro rails after the standard PDN step's connectivity check.

@@ -3,7 +3,7 @@ project:
   title:        "Vicarius"      # Project title
   author:       "Md Abrar Shahriar Kabir"      # Your name
   discord:      ""
-  description:  "A programmable serial engine with UART, I2C, SPI, PS/2, and low-speed USB demos."
+  description:  "Dual programmable protocol engines with timing rules and an independent event recorder."
   language:     "Verilog" # other examples include SystemVerilog, Amaranth, VHDL, etc
   clock_hz:     20000000       # Clock frequency in Hz (or 0 if not applicable)
 
@@ -22,6 +22,7 @@ project:
     - "engine.v"
     - "burst.v"
     - "timing_rule.v"
+    - "event_recorder.v"
 
 # The pinout of your project. Leave unused pins blank. DO NOT delete or add any pins.
 # This section is for the datasheet/website. Use descriptive names (e.g., RX, TX, MOSI, SCL, SEG_A, etc.).
@@ -38,10 +39,10 @@ pinout:
 
   # Outputs
   uo[0]: "LOAD_ACK"
-  uo[1]: "EVENT_D0"
-  uo[2]: "EVENT_D1"
-  uo[3]: "EVENT_D2"
-  uo[4]: "EVENT_D3"
+  uo[1]: "EVENT / TRACE D0"
+  uo[2]: "EVENT / TRACE D1"
+  uo[3]: "EVENT / TRACE D2"
+  uo[4]: "EVENT / TRACE D3"
   uo[5]: "RULE_STATUS0"
   uo[6]: "RULE_STATUS1"
   uo[7]: "RULE_OVERLAP"

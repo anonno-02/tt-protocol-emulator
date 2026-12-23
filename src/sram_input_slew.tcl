@@ -3,7 +3,7 @@ if {[info exists ::env(STEP_ID)] &&
     ($::env(STEP_ID) eq "OpenROAD.STAPostPNR" ||
      [string match "OpenROAD.STAMidPNR*" $::env(STEP_ID)])} {
     puts "%OL_CREATE_REPORT sram-input-slew.rpt"
-    puts "SRAM loader input slews (ns)"
+    puts "SRAM input slews (ns)"
     set pins {A_WEN A_MEN A_REN A_CLK}
     for {set bit 0} {$bit < 32} {incr bit} {
         lappend pins [format {A_DIN[%d]} $bit]
@@ -11,7 +11,8 @@ if {[info exists ::env(STEP_ID)] &&
     for {set bit 0} {$bit < 8} {incr bit} {
         lappend pins [format {A_ADDR[%d]} $bit]
     }
-    foreach instance {engine.imem engine_b.imem} {
+    foreach instance {engine.imem engine_b.imem event_recorder.memory} {
+        if {[llength [get_cells -quiet $instance]] == 0} { continue }
         foreach pin $pins {
             set pin_name "$instance/$pin"
             puts $pin_name

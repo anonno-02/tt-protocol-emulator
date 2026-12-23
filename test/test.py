@@ -72,7 +72,7 @@ from uart_program import (
     branch_data_end, branch_eq, branch_pin, data_read, data_read_indexed, data_seek,
     data_write, data_write_indexed,
     call, drive, jump, load_byte, open_drain, sample_in, set_pins, shift_in, shift_out,
-    dual_upload_nibbles, timed_dual_upload_nibbles, uart_echo, uart_tx, upload_nibbles, wait_edge, wait_clocks,
+    dual_upload_nibbles, event_upload_nibbles, timed_dual_upload_nibbles, uart_echo, uart_tx, upload_nibbles, wait_edge, wait_clocks,
 )
 
 
@@ -1104,7 +1104,7 @@ async def read_uart_echo(dut):
 @cocotb.test()
 async def test_loader_bounds_and_reset(dut):
     host = LoaderHost(dut)
-    for header in ((0, 0, 5), (1, 8)):  # Unsupported version and oversized legacy frame.
+    for header in ((0, 0, 6), (1, 8)):  # Unsupported version and oversized legacy frame.
         await host.reset()
         for nibble in [*header, *upload_nibbles([drive(1, 4)])]:
             await host.send(nibble)
@@ -5254,7 +5254,7 @@ async def test_h1_marked_loader_reject_and_reset(dut):
         assert int(dut.uio_oe.value) == 0
         assert await host.sample_marker() == 0
     await host.reset()
-    for bad in ([0, 0, 5], [0, 0, 2, 0, 0, 1, 4], frame[:-1] + [0xB]):
+    for bad in ([0, 0, 6], [0, 0, 2, 0, 0, 1, 4], frame[:-1] + [0xB]):
         for nibble in bad + [0xA]:
             await host.send(nibble)
         await ClockCycles(dut.clk, 8, rising=False)
@@ -5590,3 +5590,200 @@ async def test_h3_reactive_spi_dht22_60mhz(dut):
     finally:
         for monitor in monitors:
             monitor.cancel()
+
+# H4: all record words are obtained through the physical nibble handshake.
+async def event_read_word(host, first=0xD):
+    await host.send(first)
+    word = (int(host.dut.uo_out.value) >> 1) & 15
+    for shift in range(4, 32, 4):
+        await host.send(0xD)
+        word |= ((int(host.dut.uo_out.value) >> 1) & 15) << shift
+    return word
+
+
+async def event_read_capture(host, *, stop=True):
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tools"))
+    from event_capture import EventCapture
+    if stop:
+        await host.send(0xB)
+    header = await event_read_word(host, 0xC)
+    assert header & 255 == 1
+    assert header >> 16 <= 256
+    words = [header, await event_read_word(host)]
+    for _ in range(header >> 16):
+        words.append(await event_read_word(host))
+    assert await event_read_word(host) == 0
+    await host.send(0xE)
+    return EventCapture.from_words(words), words
+
+
+@cocotb.test()
+async def test_h4_event_merging_and_disabled_capture(dut):
+    host = LoaderHost(dut, clock_ps=16_666)
+    rng = Random(604)
+    # Include consecutive repeats and simultaneous masks, with deterministic gaps.
+    masks = [0x8181, 0x0100, 0x0001, 0, 0x0180]
+    masks += [rng.choice((0, 0, 0x2000, 0x24, 0x8080, 0xFFFF)) for _ in range(59)]
+    for mode, enable in ((1, True), (2, True), (0, True), (1, False)):
+        await host.reset()
+        a = [load_byte(0) | ((mask & 255) << 24) for mask in masks]
+        b = [load_byte(0) | ((mask >> 8) << 24) for mask in masks] if mode else None
+        await host.start_frame(event_upload_nibbles(a, b, mode=mode, enable=enable))
+        observed = []
+        for cycle in range(70):
+            tags = await host.sample_marker()
+            if mode:
+                tags |= (await host.sample_marker(bank_b=True)) << 8
+            if tags:
+                observed.append((cycle - 1, tags))
+            await FallingEdge(dut.clk)
+        expected = [(i + 1, mask if mode else mask & 255) for i, mask in enumerate(masks)
+                    if (mask if mode else mask & 255)]
+        assert observed == expected
+        capture, _ = await event_read_capture(host)
+        assert capture.enabled == enable and not capture.full and not capture.lost
+        assert list(capture.events) == (expected if enable else [])
+        assert capture.end >= 70 if enable else capture.end == 0
+        if enable:
+            from event_model import capture as model_capture
+            assert (list(capture.records), capture.lost) == model_capture(expected, capture.end)
+
+
+@cocotb.test()
+async def test_h4_long_gap_and_timestamp_boundaries(dut):
+    host = LoaderHost(dut, clock_ps=16_666)
+    await host.reset()
+    program = [0x01000000 | load_byte(0)]
+    expected = [(1, 1)]
+    for gap, tag in ((65534, 2), (65535, 4), (65536, 8), (131070, 16)):
+        left = gap - 1
+        while left:
+            wait = min(left, 65535)
+            program.append(wait_clocks(wait))
+            left -= wait
+        program.append(tag << 24 | load_byte(0))
+        expected.append((expected[-1][0] + gap, tag))
+    await host.start_frame(event_upload_nibbles(program, mode=0))
+    await ClockCycles(dut.clk, expected[-1][0] + 65540, rising=False)
+    capture, _ = await event_read_capture(host)
+    from event_model import capture as model_capture
+    assert list(capture.events) == expected
+    assert (list(capture.records), capture.lost) == model_capture(expected, capture.end)
+    assert sum(word == 0xFFFF0000 for word in capture.records) >= 3
+    assert any(word == 0xFFFF0004 for word in capture.records), capture.records
+    dut._log.info("Long-gap capture: %s, end %d", [f"{w:08x}" for w in capture.records], capture.end)
+
+
+@cocotb.test()
+async def test_h4_full_and_lost_without_overwrite(dut):
+    host = LoaderHost(dut, clock_ps=16_666)
+    for overflow in (False, True, "quiet"):
+        await host.reset()
+        program = [((i % 255 + 1) << 24) | load_byte(i & 255) for i in range(256)]
+        if overflow is True:
+            program[-1] = 0x01000000 | jump(255)
+        await host.start_frame(event_upload_nibbles(program))
+        await ClockCycles(dut.clk, 270 + (65535 if overflow == "quiet" else 0), rising=False)
+        capture, words = await event_read_capture(host)
+        assert capture.full and capture.lost == bool(overflow)
+        assert len(capture.records) == 256
+        assert list(capture.events) == [(i + 1, i % 255 + 1) for i in range(256)]
+        assert capture.replay_end == (256 if overflow else capture.end)
+        repeated, again = await event_read_capture(host, stop=False)
+        assert repeated == capture and again == words
+        dut._log.info("Full capture: end %d, lost %s, records %d", capture.end, capture.lost, len(capture.records))
+    await host.reset()
+    await host.start_frame(event_upload_nibbles([HALT]))
+    empty, _ = await event_read_capture(host)
+    assert empty.enabled and not empty.records and not empty.full and not empty.lost
+
+
+@cocotb.test()
+async def test_h4_readback_isolation_and_frame_errors(dut):
+    host = LoaderHost(dut, clock_ps=16_666)
+    a = [0x01000000 | load_byte(0),
+         0x02000000 | set_pins(1, enables=1, levels=1),
+         wait_clocks(12), 0x04000000 | set_pins(1, enables=1, levels=0),
+         wait_clocks(12), jump(1)]
+    b = [0x01000000 | load_byte(0), HALT]
+    frame = event_upload_nibbles(a, b, mode=1, rules=((1, 0x100, 0, 0), None))
+    await host.reset()
+    await host.start_frame(frame)
+    await ClockCycles(dut.clk, 12, rising=False)
+    # Header requests while recording are refused, and EXIT restores markers.
+    assert await event_read_word(host, 0xC) == 0
+    await host.send(0xE)
+    assert await host.sample_rule() == 1
+    levels = []
+    async def observe():
+        for _ in range(360):
+            if int(dut.uio_oe.value) & 1:
+                levels.append(int(dut.uio_out.value) & 1)
+            await FallingEdge(dut.clk)
+    monitor = cocotb.start_soon(observe())
+    cap, _ = await event_read_capture(host)
+    await monitor
+    assert set(levels) == {0, 1}
+    transitions = [i for i in range(1, len(levels)) if levels[i] != levels[i-1]]
+    assert len(transitions) >= 12
+    assert set(b-a for a,b in zip(transitions, transitions[1:])) == {13, 14}
+    assert cap.records
+    # Reset rejects stale memory; malformed trace config, mode, selector and incomplete image
+    # never launch the engines or enter the readout session.
+    for payload in (frame[:3] + [2] + frame[4:], frame[:4]+[3]+frame[5:],
+                    frame[:5]+[15]+frame[6:], frame[:-1]):
+        await host.reset()
+        for nibble in payload:
+            await host.send(nibble)
+        await ClockCycles(dut.clk, 12, rising=False)
+        assert int(dut.uio_oe.value) == 0
+        assert await host.sample_rule() == 0
+    await host.reset()
+    await host.start([drive(1, 2, pin=7)])
+    await ClockCycles(dut.clk, 5, rising=False)
+    assert int(dut.uio_oe.value) == 128
+
+
+@cocotb.test()
+async def test_h4_reactive_trace_and_offline_replay(dut):
+    loader = LoaderHost(dut, clock_ps=16_666)
+    inputs = 0
+    def drive_input(pin, level):
+        nonlocal inputs
+        inputs = (inputs & ~(1 << pin)) | (level << pin)
+        dut.uio_in.value = inputs
+    sensor = DhtHost(dut, loader=loader, pin=6, drive_input=lambda level: drive_input(6, level))
+    watchers = [cocotb.start_soon(sensor.watch(pin)) for pin in (dut.uio_oe, dut.uio_out)]
+    rules = ((1, 0x100, 60000, 120000), (0x100, 0x200, 1740, 1860))
+    try:
+        for gap, expected in ((900, "early"), (1500, "pass")):
+            await loader.reset()
+            sensor.master(False)
+            frame, _, _ = spi_dht22_image(reactive=True, record_events=True)
+            await loader.start_frame(frame)
+            reply = b"\x35\xFF\xC2"
+            assert await run_spi_peripheral(
+                dut, 0, reply, half_bit=12, half_period_ps=200_000, continuous=True,
+                drive_miso=lambda bit: drive_input(MISO, bit)) == (b"\x96\x00\xA7", True)
+            await Timer(gap - 800, unit="us")
+            if expected == "pass":
+                assert await sensor.read(800) == bytes.fromhex("0292807b8f")
+            else:
+                await sensor.reject(800)
+            live_status = [await loader.sample_rule(i) for i in range(2)]
+            capture, words = await event_read_capture(loader)
+            from event_model import Window
+            assert not capture.lost and not capture.full
+            for i, rule in enumerate(rules):
+                results, overlap = capture.replay(Window(*rule))
+                assert len(results) == 1 and not overlap
+                want = expected if i == 0 else ("pass" if expected == "pass" else "timeout")
+                assert results[0].status == want
+                assert live_status[i] == {"pass": 1, "early": 2, "timeout": 3}[want]
+                dut._log.info("Offline rule %d replay: %s", i+1, results[0])
+            # Preserve both the raw readback and the cycle-stamped event CSV.
+            Path(f"reactive_{expected}.hex").write_text("".join(f"{word:08X}\n" for word in words))
+            capture.write_csv(f"reactive_{expected}.csv")
+    finally:
+        for watcher in watchers:
+            watcher.cancel()

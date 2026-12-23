@@ -23,6 +23,9 @@ module tt_um_top_ggly_frvr (
     wire [8:0] program_length, program_length_b;
     wire [1:0] pin_mode;
     wire bank_b;
+    wire event_enable, trace_cmd_valid, trace_cmd_ready, trace_read_mode;
+    wire [3:0] trace_cmd, trace_reply;
+    wire event_active;
     wire [159:0] rule_config;
     wire [3:0] feedback_select;
     wire [1:0] rule_status_a, rule_status_b;
@@ -56,6 +59,9 @@ module tt_um_top_ggly_frvr (
         .bank_b(bank_b),
         .rule_config(rule_config),
         .feedback_select(feedback_select),
+        .event_enable(event_enable),
+        .trace_cmd_valid(trace_cmd_valid), .trace_cmd(trace_cmd),
+        .trace_cmd_ready(trace_cmd_ready),
         .extended(extended),
         .run(run)
     );
@@ -113,6 +119,29 @@ module tt_um_top_ggly_frvr (
         .status(rule_status_b), .overlap(rule_overlap_b)
     );
 
+`ifndef VICARIUS_NO_EVENT_RECORDER
+    // Source-cycle epoch: launch is cycle zero. At edge E+1 the recorder
+    // sees the registered markers emitted at E and the corresponding cycle.
+    reg [31:0] trace_cycle;
+    always @(posedge clk) begin
+        if (!rst_n || run)
+            trace_cycle <= 32'd0;
+        else if (event_active && !(&trace_cycle))
+            trace_cycle <= trace_cycle + 32'd1;
+    end
+    vicarius_event_recorder event_recorder (
+        .clk(clk), .rst_n(rst_n), .run(run), .enable(event_enable),
+        .cycle(trace_cycle), .tags({event_tags_b, event_tags}),
+        .cmd_valid(trace_cmd_valid), .cmd(trace_cmd), .cmd_ready(trace_cmd_ready),
+        .read_mode(trace_read_mode), .reply(trace_reply), .active(event_active)
+    );
+`else
+    assign trace_cmd_ready = 1'b1;
+    assign trace_read_mode = 1'b0;
+    assign trace_reply = 4'd0;
+    assign event_active = 1'b0;
+`endif
+
     // Lane B's local pins 0/1 map to physical 6/7 in both split modes.
     // Local pins 2/3 additionally map to physical 4/5 in balanced mode.
     assign uio_out = {split ? out_b[1:0] : out_a[7:6],
@@ -125,7 +154,12 @@ module tt_um_top_ggly_frvr (
     wire [7:0] selected_tags = split && ui_in[6] ? event_tags_b : event_tags;
     wire [2:0] selected_rule = ui_in[6] ? {rule_overlap_b, rule_status_b} :
                                           {rule_overlap_a, rule_status_a};
-    assign uo_out = {selected_rule, (ui_in[5] ? selected_tags[7:4] : selected_tags[3:0]), ack};
-    wire _unused = &{1'b0, ena, ui_in[7], out_b[7:4], oe_b[7:4]};
+    assign uo_out = {selected_rule, trace_read_mode ? trace_reply :
+                     (ui_in[5] ? selected_tags[7:4] : selected_tags[3:0]), ack};
+    wire _unused = &{1'b0, ena, ui_in[7], out_b[7:4], oe_b[7:4]
+`ifdef VICARIUS_NO_EVENT_RECORDER
+                    , event_enable, trace_cmd_valid, trace_cmd, event_active
+`endif
+                    };
 
 endmodule

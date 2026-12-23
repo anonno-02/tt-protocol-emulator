@@ -275,8 +275,8 @@ def dual_upload_nibbles(program_a, program_b, *, mode, data_a=(), data_b=(),
     return [0, 0, 3, mode, *a[3:], *b[3:]]
 
 
-def timed_dual_upload_nibbles(program_a, program_b, *, rules, feedback=(0, 0), **options):
-    """Version 4: two (start, stop, minimum, maximum) rules, or None to disable."""
+def _timing_config(rules, feedback):
+    """Pack two timing rules and both feedback selectors."""
     if len(rules) != 2 or len(feedback) != 2:
         raise ValueError("Specify two timing rules and two lane feedback selectors")
     config = []
@@ -295,8 +295,38 @@ def timed_dual_upload_nibbles(program_a, program_b, *, rules, feedback=(0, 0), *
     if any(type(s) is not int or s not in (0, 1, 2) or
            (s and rules[s - 1] is None) for s in feedback):
         raise ValueError("Feedback selector must be 0 or an enabled rule (1, 2)")
+    return [feedback[0] | feedback[1] << 2, *config]
+
+
+def timed_dual_upload_nibbles(program_a, program_b, *, rules, feedback=(0, 0), **options):
+    """Version 4: two (start, stop, minimum, maximum) rules, or None to disable."""
+    config = _timing_config(rules, feedback)
     frame = dual_upload_nibbles(program_a, program_b, **options)
-    return [0, 0, 4, frame[3], feedback[0] | feedback[1] << 2, *config, *frame[4:]]
+    return [0, 0, 4, frame[3], *config, *frame[4:]]
+
+
+def event_upload_nibbles(program_a, program_b=None, *, mode=0, enable=True,
+                         rules=(None, None), feedback=(0, 0), data_a=(), data_b=(),
+                         pins_a=(), pins_b=()):
+    """Version 5: event capture on the shared timeline, with one or two engines."""
+    config = _timing_config(rules, feedback)
+    if type(enable) is not bool:
+        raise ValueError("Event enable must be Boolean")
+    if type(mode) is not int or mode not in (0, 1, 2):
+        raise ValueError("Engine mode must be 0, 1 or 2")
+    if mode == 0:
+        if program_b is not None or data_b or pins_b or any(feedback):
+            raise ValueError("Single-engine mode has no lane B or virtual feedback")
+        if any(type(pin) is not int or not 0 <= pin < 8 for pin in pins_a):
+            raise ValueError("Declared local pin outside selected allocation")
+        images = upload_nibbles(program_a, data=data_a, marked=True)[3:]
+    else:
+        if program_b is None:
+            raise ValueError("Split mode requires two program images")
+        images = dual_upload_nibbles(program_a, program_b, mode=mode,
+                                     data_a=data_a, data_b=data_b,
+                                     pins_a=pins_a, pins_b=pins_b)[4:]
+    return [0, 0, 5, int(enable), mode, *config, *images]
 
 
 if __name__ == "__main__":

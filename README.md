@@ -2,7 +2,7 @@
 
 **Vicarius V0.5** is the frozen single-engine RTL. The [V1.0 design study](docs/v1-area-budget.md) targets two engines at 60 MHz on 8×4 tiles. Its proposed [dual trace](docs/v1-area-budget.md#dual-trace-architecture) would pair a protocol event log with a triggered digital waveform so a developer could inspect the pins around a missed deadline. The [Python model](tools/event_model.py) covers events and timing rules only.
 
-The V1.0 hardware development branch implements H3, including two independent engines, private memories, 32-bit marked words, synchronized launch, locked pin allocation and programmable timing rules. The H3 demo uses the rule verdict to decide whether a DHT22 responder should answer a request after a matching SPI transaction. [Timing rule upload format](docs/isa.md#v10-programmable-timing-rules-h3) · [Implementation plan](docs/v1-plan.md)
+The V1.0 H4 hardware development branch implements two independent engines, private memories, 32-bit marked words, synchronized launch, locked pin allocation, programmable timing rules and an independent 256-word event recorder. The reactive SPI/DHT22 demo records the marked operations, exports a cycle-stamped CSV and replays both timing rules offline. [Event capture format](docs/isa.md#v10-event-capture-h4) · [Implementation plan](docs/v1-plan.md)
 
 **A programmable serial protocol engine for Tiny Tapeout.** Upload a program to control eight bidirectional pins with up to 256 instructions and 64 writable data bytes. Eleven protocol families have been demonstrated in simulation on the same architecture. The framed buffered RTL passed the 60 MHz SRAM build, post-route setup, hold and slew checks, and Tiny Tapeout precheck. The test suite uses 20 MHz for legacy uploads and 60 MHz for the newer transfer demos.
 
@@ -56,7 +56,8 @@ In Windows PowerShell, replace `> FILE` with `| Set-Content -Encoding ascii FILE
 
 | Check | Status |
 | --- | --- |
-| V1.0 H3 RTL and tools | **126/126** RTL tests passed with each instruction memory, including all 114 V0.5 compatibility tests and twelve V1.0 tests. **5/5** assembler and host-parser checks and 11/11 architecture study checks passed. The [60 MHz global-route diagnostic](docs/v1-area-budget.md#h3-physical-feasibility-at-60-mhz) completed with positive typical setup and hold margin, zero routing overflow and four SRAM input slew findings. [H3 verification](test/README.md#v10-h3-verification) |
+| V1.0 H4 RTL and tools | **131/131** RTL tests passed with each instruction memory, including all 114 V0.5 cases. **6/6** assembler and host checks and **14/14** study and decoder tests passed. [H4 verification](test/README.md#v10-h4-verification) · [Event-only area](docs/v1-area-budget.md#h4-mapped-event-only-candidate) |
+| V1.0 H3 physical feasibility | Typical setup/hold +5.341/+0.281 ns, zero routing overflow, four SRAM input slew violations identified. [H3 diagnostic](docs/v1-area-budget.md#h3-physical-feasibility-at-60-mhz) |
 | V0.5 RTL freeze | Commit `9b23dc76` generated GDS and passed Tiny Tapeout precheck at 60 MHz. Setup, hold, and maximum slew passed at all three corners. [Corner results, remaining warnings and source hashes](test/README.md#framed-buffered-rtl-freeze-at-60-mhz) |
 | Gate-level simulation | All 87 tests at `16634b5` passed on the frozen SRAM netlist. The 27 newer JTAG, CAN, 1-Wire and DHT tests have local RTL results. [GitHub gate-level job](https://github.com/anonno-02/tt-protocol-emulator/actions/runs/50525945731/job/155907425882) |
 | Datasheet and layout viewer | GitHub Actions builds the PDF and deploys the layout viewer from a full `main` build. [Workflow details](test/README.md#layout-and-gate-level-checks) |

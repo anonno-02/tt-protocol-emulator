@@ -6,7 +6,7 @@
 
 For example, a controller reads a status byte over SPI. A millisecond later, it polls an emulated sensor. Vicarius could check the time between those transactions, deliberately leave the sensor silent on an early poll and record the events that explain the failure. An engineer could change the permitted delay and repeat the test without rewriting the protocol implementations.
 
-**Evidence boundary.** Only [Vicarius V0.5](https://github.com/anonno-02/tt-protocol-emulator/commit/9b23dc76a766402b2fec9d4a6ecaaf70ae0acacf) has physical implementation results. V1.0 H3 implements dual-engine RTL, marked uploads and two timing rules. Trace capture and host VCD export remain planned. Timing closure requires a new physical build.
+**Evidence boundary.** [Vicarius V0.5](https://github.com/anonno-02/tt-protocol-emulator/commit/9b23dc76a766402b2fec9d4a6ecaaf70ae0acacf) has passed the full physical flow. V1.0 H3 has preliminary global-route results. H4 implements an event recorder and host readback on top of the two timing rules. Waveform capture and VCD export remain planned. H4 timing closure and the third macro placement require a physical build.
 
 ## Why change the design?
 
@@ -193,6 +193,29 @@ Both SRAMs retained their planned FS orientation and coordinates. The stripe ext
 
 The measured margin and zero global-routing overflow support moving to the event-only recorder feasibility checkpoint. The four SRAM slew repairs and all-corner signoff remain tracked. The local diagnostic archive and logs are in `test/sim_build/v1-h3-regression/`. No full GDS or precheck was part of this diagnostic.
 
+### H4 mapped event-only candidate
+
+H4 adds a 256 × 32 event SRAM, a 32-bit launch-relative cycle counter, capture controller and command/readout logic to the two-engine, two-rule design. Version 5 supports single and split modes. The recorder merges source markers into one record per cycle and stops appending when full. The counter saturates at its 32-bit limit. The [host utility](../tools/event_capture.py) exports source-cycle CSV and replays observed events.
+
+| Hierarchical mapping, slow CMOS5L library | H3 | H4 event-only | Increment |
+| --- | ---: | ---: | ---: |
+| Standard-cell area (µm²) | 214,419.18 | 228,716.16 | 14,296.98 |
+| Sequential cells | 2,144 | 2,294 | 150 |
+| SRAM macro count | 2 | 3 | 1 |
+| Macro footprint (µm²) | 98,977 | 148,465.5 | 49,488.5 |
+
+The event recorder itself maps to 10,313.84 µm² and 113 sequential cells. The overall increase in mapped standard-cell area is 6.67%, including the shared timestamp and loader changes. Using H3's measured global-route cell area of 307,093 µm² and the historical 1.47 multiplier for the increment gives an estimated 328,110 µm² of routed standard cells. Subtracting a conservative 66,000 µm² third-SRAM reservation from the measured H3 legal row area yields approximately 31.9% row occupancy. These are estimates until the three-macro design is placed and routed.
+
+The provisional third SRAM origin is (1217.28, 3.78) µm with FS orientation, 27 Metal4 stripe pitches from lane A. This coordinate fits the 8×4 die and preserves the horizontal row-site grid. The prepared SRAM flow describes all three macro instances and power connections, with 132 input slew targets. The independent build switch `VICARIUS_NO_EVENT_RECORDER` removes the recorder for a waveform-only hardware study. The 14 H3 ECO buffer sites must be rechecked against the new placement. No H4 physical flow was launched.
+
+Synthesis artifacts are local in `test/sim_build/v1-h4-synth/`. The measurement uses the same hierarchical Yosys mapping and slow CMOS5L standard-cell Liberty file as H3. With `LIB` set to that Liberty path, reproduce the mapped hierarchy in a POSIX shell from the repository root.
+
+```sh
+yosys -p "read_verilog -D VICARIUS_INSTRUCTION_SRAM src/project.v src/loader.v src/engine.v src/imem_sram.vh src/burst.v src/timing_rule.v src/event_recorder.v; synth -top tt_um_top_ggly_frvr -noabc; check -assert; dfflibmap -liberty $LIB; abc -liberty $LIB; clean; stat -liberty $LIB"
+```
+
+H3 provides the preliminary physical baseline, and the final V1.0 target still requires H7 signoff.
+
 Row use counts standard cells against the placement rows left after SRAM clearance. Core use includes the physical macro area. The [60% placement target](../src/config.json) is a planning reference. It does not establish that the layout routes or meets timing.
 
 | Budget item | Standard | Adverse |
@@ -205,7 +228,7 @@ Row use counts standard cells against the placement rows left after SRAM clearan
 | Row reservation per SRAM, including clearance | 66,000 µm² | 72,000 µm² |
 | Additional growth on standard cells | 15% | 20% |
 
-The only routed logic measurement here is V0.5. The shared control, monitor and recorder budgets are estimates. Both monitors together need 208 bits for two pairs of 16-bit masks, two pairs of 24-bit limits and two 24-bit counters, before staging and status. At 48.9888 µm² per `dfrbpq_1` those flops alone cost about 10,190 µm².
+The table below retains the initial V0.5-based comparison. H3 has a measured global-route result and H4 has a mapped standard-cell result; future recorder and final routed costs remain estimates. Both monitors together need 208 bits for two pairs of 16-bit masks, two pairs of 24-bit limits and two 24-bit counters, before staging and status. At 48.9888 µm² per `dfrbpq_1` those flops alone cost about 10,190 µm².
 
 **Why the waveform allowance increased.** The earlier equal-controller estimate charged 10,000 µm² per bank. A triggered ring also needs sample staging, trigger control, pointers, divider and metadata. As a sizing proxy, allow 192 enabled bits (one `dfrbpq_1` and one `mux2_1` per bit) plus 512 `and2_1` gate equivalents. The local slow library gives `192 × (48.9888 + 18.144) + 512 × 9.072 = 17,534 µm²` rounded. Applying the V0.5 routing factor of 1.47 gives about 25,776 µm², rounded up to 26,000 µm². The adverse case allows 40,000 µm². Replace these proxies with module-level synthesis before committing the floorplan.
 

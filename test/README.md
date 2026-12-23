@@ -6,10 +6,10 @@
 
 | Check | Result |
 | --- | --- |
-| V1.0 H3 flip-flop RTL regression | 126/126 passed |
-| V1.0 H3 SRAM RTL regression | 126/126 passed |
-| Assembler and host frame validation | 5/5 passed |
-| V1.0 study tests | 11/11 passed |
+| V1.0 H4 flip-flop RTL regression | 131/131 passed |
+| V1.0 H4 SRAM RTL regression | 131/131 passed |
+| Assembler and host frame validation | 6/6 passed |
+| V1.0 study and event decoder tests | 14/14 passed |
 | V0.5 frozen SRAM layout at 60 MHz | GDS and precheck passed; see [corner results](#framed-buffered-rtl-freeze-at-60-mhz) |
 | V1.0 H3 global-route physical review | Typical setup and hold pass; zero global-route overflow; four SRAM input slew violations identified. [Measured results](../docs/v1-area-budget.md#h3-physical-feasibility-at-60-mhz) |
 | [GitHub gate-level regression at `16634b5`](https://github.com/anonno-02/tt-protocol-emulator/actions/runs/50525945731/job/155907425882) | 87/87 passed |
@@ -18,6 +18,49 @@
 | 1-Wire DS18B20 discovery and function commands | 6/6 passed with each instruction memory |
 | DHT11/DHT22 response, repeated transactions and boundaries | 5/5 passed with each instruction memory |
 | Physical bench | Pending |
+
+### V1.0 H4 verification
+
+The complete 131-test inventory preserves all 126 H3 cases, including the 114 V0.5 compatibility cases. The five additional H4 cocotb cases use the external loader handshake to read every event record at a nominal 60 MHz. The upload and record protocol are specified in the [ISA](../docs/isa.md#v10-event-capture-h4).
+
+| H4 test | Verified behavior |
+| --- | --- |
+| Event merging and disabled capture | Single engine, both split allocations, simultaneous and repeated marker masks, independent pin observation and zero capture when disabled |
+| Long gaps and timestamp boundaries | 65,534, 65,535, 65,536 and 131,070 clock gaps, exact empty extension words and event priority on the maximum-delta edge |
+| Full and lost without overwrite | All 256 addresses, full versus lost, loss on an additional event or quiet-gap extension, stable reread, out-of-range stream termination and reset invalidation |
+| Readback isolation and frame errors | Refusal while active, repeated pin activity during readback, preserved rule verdict, malformed configuration and incomplete upload rejection |
+| Reactive trace and offline replay | SPI reply, accepted DHT22 reading and rejected early poll, chronological SRAM readout and independent evaluation of both timing rules |
+
+The capture range is separately tested with explicit source cycle inputs at `FFFFFFFE` and `FFFFFFFF`. Both memory models preserved the last record and returned the range flag and maximum timestamp without wrapping.
+
+```sh
+iverilog -g2012 -s event_recorder_range_tb -o range.vvp src/event_recorder.v test/event_recorder_range_tb.v
+vvp range.vvp
+```
+
+The SRAM model uses the same testbench with `-D VICARIUS_INSTRUCTION_SRAM -D FUNCTIONAL -D SIM` and the two IHP behavioral model files included.
+
+| H4 full local regression | Logged passes before interruption | Resumed XML passes | Total passed | Failed |
+| --- | ---: | ---: | ---: | ---: |
+| Flip-flop memory | 97 | 34 | 131 | 0 |
+| SRAM memory | 97 | 34 | 131 | 0 |
+
+The first run was interrupted before its XML results were written. The exact 97 completed test names per variant were retained from the cocotb pass logs. The remaining 34 tests per variant ran in eight shards and completed in 9m 00s on Dec 23. The combined coverage check found zero missing, duplicated or failed tests. Original logs are in `test/sim_build/v1-h4-regression/` and resumed XML, logs and `combined-summary.json` are in `test/sim_build/v1-h4-resume/`. An initial flip-flop targeted group failed to open its waveform file; all its tests subsequently passed in the resumed regression. Six assembler and host tests, including mocked board readback, and fourteen architecture/decoder tests passed.
+
+#### Recorded SPI/DHT22 experiment
+
+The following source-cycle timestamps came from SRAM readback using the version-5 upload. Relative to the SPI marker, the passing request arrived after 90,008 clocks and the DHT preamble followed 1,796 clocks later. The early request arrived after 54,007 clocks and produced no preamble marker.
+
+| Case | SPI match | Qualified request | Sensor preamble | Rule 1 | Rule 2 |
+| --- | ---: | ---: | ---: | --- | --- |
+| Early | 593 | 54,600 | — | Early | Timeout |
+| Accepted | 593 | 90,601 | 92,397 | Pass | Pass |
+
+The early capture contains two records. The passing capture contains nine records, including six empty long-gap extensions. Neither has a lost record. Rule replay from the host readback matches the live rule outputs and the independently decoded DHT22 payload `02 92 80 7B 8F`.
+
+Generate the marked program with `python test/dual_program.py --reactive --record-events`. Select the new cases with `COCOTB_TEST_FILTER=test_h4_`. Local waveform and readback evidence is under `test/sim_build/v1-h4-targeted/sram/reactive/`, including `tb.fst`, `reactive_pass.hex`, `reactive_pass.csv`, `reactive_early.hex` and `reactive_early.csv`. Run the [decoder](../tools/event_capture.py) on the saved hexadecimal readback to reproduce the CSV and reclassify timing windows.
+
+The [H4 area measurement](../docs/v1-area-budget.md#h4-mapped-event-only-candidate) maps 228,716.16 µm² of standard cells, 2,294 sequential cells and three SRAMs. The standalone event recorder adds 10,313.84 µm² of mapped logic. Final placement and all-corner timing remain open.
 
 ### V1.0 H3 verification
 
