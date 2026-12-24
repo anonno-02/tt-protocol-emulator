@@ -2,6 +2,7 @@
 
 import argparse
 import json
+import os
 from pathlib import Path
 import re
 from urllib.request import urlretrieve
@@ -125,6 +126,42 @@ H7_SIGNOFF_BUFFER_SITES = {
 }
 
 
+TRACE_MEMORIES = ("event_recorder.memory", "waveform_recorder.memory")
+TRACE_X = {"baseline": 1217.28, "right-edge": 1304.64}
+
+
+def buffer_seeds(layout):
+    """Starting points only. The 13 recorder sites follow the corresponding SRAM."""
+    sites = {**H7_BUFFER_SITES, **H7_SIGNOFF_BUFFER_SITES}
+    shift = TRACE_X[layout] - TRACE_X["baseline"]
+    return {target: [round(x + shift, 2), y] if target.split("/")[0] in TRACE_MEMORIES else [x, y]
+            for target, (x, y) in sites.items()}
+
+
+def reviewed_sites(path, layout):
+    report = json.loads(path.read_text())
+    expected = buffer_seeds(layout)
+    if not (report["ready"] is True and report["layout"] == layout
+            and report["clock_mhz"] == 60 and report["sha"] == os.environ["GITHUB_SHA"]
+            and report["run_id"] == os.environ["DIAGNOSTIC_RUN_ID"]
+            and report["repository"] == os.environ["GITHUB_REPOSITORY"]
+            and report["ref"] == os.environ["GITHUB_REF"]
+            and report["seeds"] == expected and report["sites"].keys() == expected.keys()):
+        raise ValueError("Diagnostic did not qualify this revision, branch and SRAM layout")
+    sites = report["sites"]
+    occupied = set()
+    for target, (x, y) in sites.items():
+        col, row = round(x / 0.48), round(y / 3.78)
+        footprint = {(col + i, row) for i in range(13)}
+        if (abs(col * 0.48 - x) > 1e-6 or abs(row * 3.78 - y) > 1e-6
+                or not 6 <= col <= 3586 - 13 or not 1 <= row <= 186
+                or occupied.intersection(footprint)):
+            raise ValueError(f"Invalid or overlapping buffer site at {target}")
+        occupied.update(footprint)
+    # Preserve the insertion order from H7, independent of JSON key order.
+    return {target: sites[target] for target in expected}
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--clock", type=int, choices=(20, 48, 60), default=20)
@@ -136,7 +173,18 @@ def main():
     parser.add_argument("--waveform-only", action="store_true",
                         help="Build the H5 waveform-only candidate")
     parser.add_argument("--event-only", action="store_true", help="Build the H4 event-only candidate")
+    parser.add_argument("--layout", choices=TRACE_X, default="baseline")
+    parser.add_argument("--audit", type=Path, help="Reviewed right-edge placement report")
     args = parser.parse_args()
+    if args.layout == "right-edge":
+        if (args.clock != 60 or args.memory != "sram" or args.event_only
+                or args.waveform_only or args.without_event):
+            parser.error("Right-edge requires the 60 MHz dual-recorder SRAM build")
+        if not args.global_route and not args.audit:
+            parser.error("Run and review the right-edge global-route diagnostic first")
+    if args.audit and (args.global_route or args.layout != "right-edge"):
+        parser.error("--audit applies only to a right-edge full build")
+    sites = reviewed_sites(args.audit, args.layout) if args.audit else buffer_seeds(args.layout)
     if args.event_only and (args.waveform_only or args.without_event):
         parser.error("Select a single physical recorder configuration")
     config_path = Path("src/config.json")
@@ -156,15 +204,17 @@ def main():
         base = "pdk_dir::libs.ref/sg13cmos5l_sram"
         positions = {instance: [round(3.36 + offset, 2), 3.78]
                      for instance, offset in SRAM_X_OFFSETS.items()}
-        # 27 stripe pitches from lane A, on the same legal row/site grid.
+        # Right-edge ends at core x=1721.28. The stripe extension remaps
+        # the crossing grid stripes onto the new SRAM power columns.
+        trace_x = TRACE_X[args.layout]
         orientations = {}
         if args.waveform_only:
-            positions["waveform_recorder.memory"] = [1217.28, 3.78]
+            positions["waveform_recorder.memory"] = [trace_x, 3.78]
         elif not args.without_event:
-            positions["event_recorder.memory"] = [1217.28, 3.78]
+            positions["event_recorder.memory"] = [trace_x, 3.78]
             if not args.event_only:
                 # Aligned Metal4 columns, separate rows. Signal edges face the channel.
-                positions["waveform_recorder.memory"] = [1217.28, 529.20]
+                positions["waveform_recorder.memory"] = [trace_x, 529.20]
                 orientations["waveform_recorder.memory"] = "N"
         config.update({
             "VERILOG_DEFINES": ["VICARIUS_INSTRUCTION_SRAM", *defines],
@@ -227,7 +277,7 @@ def main():
         if not (args.event_only or args.waveform_only or args.without_event):
             config["INSERT_ECO_BUFFERS"] = [
                 {"target": target, "buffer": "sg13cmos5l_buf_8", "placement": site}
-                for target, site in {**H7_BUFFER_SITES, **H7_SIGNOFF_BUFFER_SITES}.items()
+                for target, site in sites.items()
             ]
             # GRT repair reached +0.115 ns at the slow corner, but extracted
             # timing fell to -1.897 ns. Reserve 2.5 ns for routing degradation.

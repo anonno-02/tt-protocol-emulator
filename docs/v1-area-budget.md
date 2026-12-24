@@ -371,7 +371,26 @@ The full four-SRAM configuration appends two `sg13cmos5l_buf_8` output-load repa
 
 Local configuration generation confirms four SRAMs and exactly 75 unique targets with the expected sites. Both target terminals appear in the pre-ECO and routed DEFs. Extracted capacitance and timing for this candidate remain pending. The preceding build had only +0.082 ns slow-corner setup slack, so review the new all-corner reports even if GitHub shows success.
 
-After pushing `codex/v1-hardware`, manually dispatch the [GDS workflow](https://github.com/anonno-02/tt-protocol-emulator/actions/workflows/gds.yaml) on that branch with `clock_mhz=60`, `flow=full`, `instruction_memory=sram` and `librelane_version=3.1.0.dev4`. Confirm all 75 buffers in the final layout and review setup, hold, slew, capacitance, fanout, power, routing and LVS. Require the Tiny Tapeout precheck and complete gate-level inventory for that same netlist. The candidate remains unfrozen pending that review.
+After pushing `codex/v1-hardware`, manually dispatch the [GDS workflow](https://github.com/anonno-02/tt-protocol-emulator/actions/workflows/gds.yaml) on that branch with `layout=baseline`, `clock_mhz=60`, `flow=full`, `instruction_memory=sram` and `librelane_version=3.1.0.dev4`. Leave `diagnostic_run_id` blank. Confirm all 75 buffers in the final layout and review setup, hold, slew, capacitance, fanout, power, routing and LVS. Require the Tiny Tapeout precheck and complete gate-level inventory for that same netlist. The candidate remains unfrozen pending that review.
+
+### H7 right-edge layout
+
+The two recorder SRAMs move 87.36 µm to the right. The instruction memories, all 43 top-left signal pins, clock, RTL and tile size stay fixed. The placer can use all legal rows. Both recorder macros end at the core boundary of 1,721.28 µm, leaving the 2.88 µm tile margin.
+
+| SRAM | Baseline x (µm) | Right-edge x (µm) | Both y (µm) | Orientation |
+| --- | ---: | ---: | ---: | --- |
+| Engine A | 3.36 | 3.36 | 3.78 | FS |
+| Engine B | 677.76 | 677.76 | 3.78 | FS |
+| Event trace | 1,217.28 | 1,304.64 | 3.78 | FS |
+| Waveform trace | 1,217.28 | 1,304.64 | 529.20 | N |
+
+**Local estimates.** The placement model reproduced all 294 baseline row segments. For right-edge it predicts 976,116 µm² of legal rows and 38.68% occupancy using the prior 377,522 µm² of standard cells. Replaying the stripe allocator with the prior grid and the SRAM LEF predicts 19 VPWR and 19 VGND stripes per macro with a minimum opposite-rail gap of 2.34 µm. The full flow must still demonstrate electrical connectivity, IR drop, routing and timing.
+
+**Buffer review.** In run 51322551305 the insertion DEF placed 48 of 73 buffers away from their requested origins. Some original sites held timing cells. The two additional baseline sites are clear in the pre-ECO and pre-fill detailed-route DEFs. The baseline keeps its exact configuration. On right-edge, eight event and five waveform buffer origins follow their memories. All 75 starting footprints fit the predicted rows without mutual overlap. Occupancy by placed logic remains unknown.
+
+The [audit](../.github/scripts/audit-buffers.py) includes timing cells, checks terminal identity and uses the intersection of free spaces in the global-route and post-resizer DEFs. Each buffer occupies 13 consecutive sites. The search keeps available origins and proposes nearby alternatives for blocked sites. Replaying the archived H6 diagnostic found 75 common sites, 176 measured SRAM inputs and the known 17 typical slew findings. These measurements apply to H6 only. Review the [new diagnostic](../test/README.md#h7-candidate-runs) before full GDS. The final insertion and routed DEFs determine the actual positions and connections.
+
+### Historical area estimates
 
 Row use counts standard cells against the placement rows left after SRAM clearance. Core use includes the physical macro area. The [60% placement target](../src/config.json) is a planning reference. It does not establish that the layout routes or meets timing.
 
