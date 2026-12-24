@@ -360,6 +360,19 @@ Each corner also reports 172 clock-leaf and nine other fanout findings. The buil
 
 [Final reports](https://github.com/anonno-02/tt-protocol-emulator/actions/runs/51322551305/artifacts/17661301829) · [GDS and netlist](https://github.com/anonno-02/tt-protocol-emulator/actions/runs/51322551305/artifacts/17659649610) · [Precheck](https://github.com/anonno-02/tt-protocol-emulator/actions/runs/51322551305/artifacts/17662438987) · [Gate-level results](https://github.com/anonno-02/tt-protocol-emulator/actions/runs/51322551305/artifacts/17682127075). Local evidence is in `test/sim_build/v1-h7-73-buffer/`.
 
+### H7 75-buffer candidate
+
+The full four-SRAM configuration appends two `sg13cmos5l_buf_8` output-load repairs to the 73-buffer build. The new sites were audited against both placement snapshots from run 51322551305. The original buffer order, 60 MHz target, 2.5 ns post-global-route setup repair margin and RTL are preserved.
+
+| Target | Buffer origin (µm) | Worst measured load before repair | Limit |
+| --- | --- | ---: | ---: |
+| `engine_b.imem/A_DOUT[22]` | (989.76, 162.54) | 67.557 fF | 64.000 fF |
+| `_17816_/X` | (519.84, 158.76) | 308.109 fF | 300.000 fF |
+
+Local configuration generation confirms four SRAMs and exactly 75 unique targets with the expected sites. Both target terminals appear in the pre-ECO and routed DEFs. Extracted capacitance and timing for this candidate remain pending. The preceding build had only +0.082 ns slow-corner setup slack, so review the new all-corner reports even if GitHub shows success.
+
+After pushing `codex/v1-hardware`, manually dispatch the [GDS workflow](https://github.com/anonno-02/tt-protocol-emulator/actions/workflows/gds.yaml) on that branch with `clock_mhz=60`, `flow=full`, `instruction_memory=sram` and `librelane_version=3.1.0.dev4`. Confirm all 75 buffers in the final layout and review setup, hold, slew, capacitance, fanout, power, routing and LVS. Require the Tiny Tapeout precheck and complete gate-level inventory for that same netlist. The candidate remains unfrozen pending that review.
+
 Row use counts standard cells against the placement rows left after SRAM clearance. Core use includes the physical macro area. The [60% placement target](../src/config.json) is a planning reference. It does not establish that the layout routes or meets timing.
 
 | Budget item | Standard | Adverse |

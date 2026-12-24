@@ -118,6 +118,10 @@ H7_SIGNOFF_BUFFER_SITES = {
     "waveform_recorder.memory/A_DIN[5]": [1273.92, 510.30],
     "waveform_recorder.memory/A_DIN[6]": [1284.96, 510.30],
     "waveform_recorder.memory/A_DIN[7]": [1296.48, 510.30],
+    # Append the two output-load repairs audited in run 51322551305
+    # so the previous 73 buffers retain their insertion order.
+    "engine_b.imem/A_DOUT[22]": [989.76, 162.54],
+    "_17816_/X": [519.84, 158.76],
 }
 
 

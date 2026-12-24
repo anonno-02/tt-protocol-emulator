@@ -11,6 +11,7 @@
 | Assembler and host frame validation | 9/9 passed |
 | V1.0 study and trace decoder tests | 16/16 passed |
 | V0.5 frozen SRAM layout at 60 MHz | GDS and precheck passed; see [corner results](#framed-buffered-rtl-freeze-at-60-mhz) |
+| V1.0 H7 75-buffer candidate | Local configuration verified. Full GDS, precheck and gate-level results pending. [Candidate and reproducibility](../docs/v1-area-budget.md#h7-75-buffer-candidate) |
 | V1.0 H7 73-buffer build | GDS, 10/10 prechecks and 141/141 gate-level tests passed at 60 MHz. Setup, hold and slew pass at all corners. Two capacitance violations remain per corner. [H7 results](../docs/v1-area-budget.md#h7-73-buffer-signoff-run-at-60-mhz) |
 | V1.0 H6 global-route physical review | Four SRAMs; typical setup +5.105 ns and hold +0.261 ns; zero overflow; 17 instruction SRAM input slew violations. [Measured results](../docs/v1-area-budget.md#h6-physical-feasibility-at-60-mhz) |
 | [GitHub gate-level regression at `16634b5`](https://github.com/anonno-02/tt-protocol-emulator/actions/runs/50525945731/job/155907425882) | 87/87 passed |
