@@ -1,6 +1,6 @@
 # Vicarius V1.0 implementation and competition plan
 
-**Current step — H7 open.** Run one [right-edge diagnostic](../test/README.md#h7-candidate-runs) at 60 MHz. Review the actual DEFs, power stripes, timing, congestion and proposed placements for all 75 targets before requesting its full build. Keep the [75-buffer baseline](v1-area-budget.md#h7-75-buffer-candidate) available for an independent full run on the same commit. Neither layout has qualified for a V1.0 freeze.
+**Current step — H7 open.** Both layouts are ready for independent 60 MHz full GDS runs. The right-edge candidate uses all 75 placements audited from diagnostic 51564284122. [Launch settings](../test/README.md#h7-candidate-runs)
 
 [Hardware checkpoints](#hardware-checkpoints) · [Freeze checklist](#freeze-checklist) · [Protocol queue](#protocol-queue) · [Release calendar](#release-calendar) · [Submission checklist](#submission-checklist)
 
@@ -48,7 +48,7 @@ Work in order. Each row is one focused implementation checkpoint. Record the evi
 | H4 | Add the event recorder alone and host readback. | Verify merged tags, long-gap records, timestamps, full and lost flags, readback isolation and offline replay. Save a reproducible event-only candidate and its measured costs. | Complete, event-only candidate preserved |
 | H5 | Verify the waveform recorder alone. Add the host VCD exporter. | Compare against an independent pin monitor. Exercise all trigger sources, dividers 1, 6, 60, 600 and 1,024, early triggers, retriggers, wrap, pre-trigger counts 0, 128 and 255, manual stop and reset. Measure controller area and SRAM routing. | Complete, waveform-only candidate preserved |
 | H6 | Combine the recorders. Select the candidate after the physical feasibility review. | Check simultaneous writes, staggered stops, stale metadata, rollover and full-bank isolation. Compare pins across neither, event-only, waveform-only and dual capture. Save passing and failing examples of the signature experiment. Check four-macro power and 60 MHz global-route STA. | Feasibility review complete; slew, fanout and electrical closure tracked at H7 |
-| H7 | Qualify and freeze one candidate. | Complete every applicable item in the freeze checklist. Record the exact sources, build configuration, evidence and fallback decision. | Open. Baseline preserved. Right-edge global route and site review next. |
+| H7 | Qualify and freeze one candidate. | Complete every applicable item in the freeze checklist. Record the exact sources, build configuration, evidence and fallback decision. | Open. Baseline preserved. Both full runs pending. |
 
 ### Failure and fallback policy
 
@@ -164,4 +164,4 @@ Update the active row, evidence and next step after each checkpoint. Keep only v
 | H7 corrected attempt | `8983d14`, four SRAMs, 60 MHz | [Extracted signoff results](v1-area-budget.md#h7-corrected-full-run-results-at-60-mhz), all 55 ECO buffers preserved, power/grid/IR and LVS pass, routing DRC zero. Slow setup −1.897 ns, slew and capacitance findings. | Open; measured next repair configuration prepared locally; precheck and full gate-level jobs skipped; local KLayout DRC/pin checks and 3/3 routed-netlist smoke cases passed. |
 | H7 73-buffer attempt | `140aca9`, four SRAMs, 60 MHz | [GDS, ten prechecks and 141 gate-level cases passed](v1-area-budget.md#h7-73-buffer-signoff-run-at-60-mhz). All-corner setup/hold pass, zero slew. | Open; two capacitance violations per corner and fanout findings. No freeze. |
 | H7 75-buffer candidate | Four SRAMs at 60 MHz with two audited output-load repairs | [Local configuration checks](v1-area-budget.md#h7-75-buffer-candidate) confirm all 75 unique targets and unchanged RTL. | Ready for an independent full run. |
-| H7 right-edge candidate | Two trace memories moved 87.36 µm east on the same RTL | [Local geometry and audit replay](v1-area-budget.md#h7-right-edge-layout). Both layouts use one branch and a separate workflow run per selection. | Awaiting one right-edge diagnostic and manual review. |
+| H7 right-edge candidate | Two trace memories moved 87.36 µm east on the same RTL | [Local geometry and audit replay](v1-area-budget.md#h7-right-edge-layout). Both layouts use one branch and a separate workflow run per selection. | Audit replay complete. Full signoff pending. |

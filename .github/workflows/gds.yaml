@@ -7,12 +7,12 @@ on:
   workflow_dispatch:
     inputs:
       layout:
-        description: SRAM placement (right-edge requires a 60 MHz SRAM diagnostic first)
+        description: SRAM placement (right-edge uses reviewed sites at 60 MHz)
         type: choice
         options: [baseline, right-edge]
         default: baseline
       diagnostic_run_id:
-        description: Reviewed run ID for right-edge full only (leave blank for diagnostics and baseline)
+        description: Optional newer diagnostic for right-edge full (blank uses pinned sites)
         type: string
         required: false
       clock_mhz:
@@ -54,7 +54,7 @@ jobs:
             exit 1
           fi
           if [[ "$LAYOUT/$FLOW" == right-edge/full ]]; then
-            if [[ ! "$DIAGNOSTIC_RUN_ID" =~ ^[1-9][0-9]+$ ]]; then
+            if [[ -n "$DIAGNOSTIC_RUN_ID" && ! "$DIAGNOSTIC_RUN_ID" =~ ^[1-9][0-9]+$ ]]; then
               echo "::error::Run right-edge global-route, review its buffer report and supply that run ID."
               exit 1
             fi
@@ -69,7 +69,7 @@ jobs:
           submodules: recursive
 
       - name: Check diagnostic provenance
-        if: env.LAYOUT == 'right-edge' && env.FLOW == 'full'
+        if: env.LAYOUT == 'right-edge' && env.FLOW == 'full' && inputs.diagnostic_run_id != '' && inputs.diagnostic_run_id != '51564284122'
         uses: actions/github-script@v9
         with:
           script: |
@@ -83,7 +83,7 @@ jobs:
             }
 
       - name: Load reviewed right-edge placements
-        if: env.LAYOUT == 'right-edge' && env.FLOW == 'full'
+        if: env.LAYOUT == 'right-edge' && env.FLOW == 'full' && inputs.diagnostic_run_id != '' && inputs.diagnostic_run_id != '51564284122'
         uses: actions/download-artifact@v4
         with:
           name: right-edge-buffer-audit
@@ -95,7 +95,7 @@ jobs:
         run: |
           extra=(--layout "$LAYOUT")
           if [[ "$FLOW" == "global-route" ]]; then extra+=(--global-route); fi
-          if [[ "$LAYOUT/$FLOW" == right-edge/full ]]; then extra+=(--audit runs/reviewed/buffer-audit.json); fi
+          if [[ "$LAYOUT/$FLOW" == right-edge/full && -n "$DIAGNOSTIC_RUN_ID" && "$DIAGNOSTIC_RUN_ID" != 51564284122 ]]; then extra+=(--audit runs/reviewed/buffer-audit.json); fi
           python3 .github/scripts/prepare-hardening.py --clock "$CLOCK_MHZ" --memory "$MEMORY" "${extra[@]}"
 
       - name: Checkout Tiny Tapeout tools for diagnostics

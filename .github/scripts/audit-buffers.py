@@ -64,7 +64,7 @@ def check_power(text, macros, lef):
     return gap / 1000
 
 
-def snapshot(text, sizes, macros, targets):
+def snapshot(text, sizes, macros, targets, drivers):
     if "UNITS DISTANCE MICRONS 1000 ;" not in text:
         raise ValueError("Unexpected DEF units")
     # One bit per 0.48 um site. Only full legal rows can contribute free space.
@@ -75,8 +75,8 @@ def snapshot(text, sizes, macros, targets):
     entries = re.findall(r"^    - (\S+) (\S+) .*?\+ (PLACED|FIXED) \( (\d+) (\d+) \) (\S+)", components, re.M)
     if len(entries) != int(components.split()[0]) or not free:
         raise ValueError("Incomplete DEF placement")
-    actual, drivers = {}, {}
-    driver_names = {t.split("/")[0] for t in DRIVERS}
+    actual, driver_positions = {}, {}
+    driver_names = {t.split("/")[0] for t in drivers}
     for name, cell, status, x, y, orient in entries:
         x, y = int(x), int(y)
         if cell == MACRO and status == "FIXED":
@@ -87,7 +87,7 @@ def snapshot(text, sizes, macros, targets):
             raise ValueError(f"Unsupported placement at {name}")
         free[y] &= ~(((1 << (width//480)) - 1) << (x//480))
         if name in driver_names:
-            drivers[name] = (x, y)
+            driver_positions[name] = (x, y)
     if actual != macros:
         raise ValueError(f"Unexpected SRAM locations {actual}")
     nets = text.split("END SPECIALNETS")[1].split("END NETS")[0]
@@ -95,12 +95,12 @@ def snapshot(text, sizes, macros, targets):
     missing = [t for t in targets if tuple(t.split("/")) not in terminals]
     if missing:
         raise ValueError(f"Missing ECO terminals {missing}")
-    for target, (net, load) in DRIVERS.items():
+    for target, (net, load) in drivers.items():
         _, marker, body = nets.partition("    - " + net + " ")
         segment = body.split(";")[0] if marker else ""
         if f"( {target.replace('/', ' ')} )" not in segment or f"( {load} )" not in segment:
             raise ValueError(f"Re-evaluate driver {target} on {net}")
-    return free, drivers
+    return free, driver_positions
 
 
 def place(snapshots, seeds, width):
@@ -119,7 +119,7 @@ def place(snapshots, seeds, width):
     # Reserve all unchanged legal origins before finding replacements.
     for target, (sx, sy) in seeds.items():
         x, y = nm(sx), nm(sy)
-        if target in DRIVERS:
+        if target.split("/")[0] in first[1]:
             px, py = first[1][target.split("/")[0]]
             if abs(x-px) + abs(y-py) > 30000:
                 x, y = px, py
@@ -133,7 +133,7 @@ def place(snapshots, seeds, width):
         def nearby(b):
             if abs(b-y) > 12*3780:
                 return False
-            if target in DRIVERS:
+            if target.split("/")[0] in first[1]:
                 return True
             if target.startswith("waveform_recorder."):
                 return 470000 <= b <= 514080
@@ -165,10 +165,14 @@ def audit(root, layout, cell_lef=None, macro_lef=None):
     stages = [one(root, "*-openroad-globalrouting"), one(root, "*-openroad-resizertimingpostgrt")]
     if Path(state["def"]).parent.name != stages[-1].name:
         raise ValueError("Final STA used an unexpected DEF")
+    drivers = DRIVERS.copy()
+    if layout == "right-edge":
+        del drivers["fanout784/X"]
+        drivers["fanout788/X"] = ("net788", "_25723_ A")
     snapshots, gaps = [], []
     for stage in stages:
         data = one(stage, "tt_um_top_ggly_frvr.def").read_text()
-        snapshots.append(snapshot(data, sizes, macros, seeds))
+        snapshots.append(snapshot(data, sizes, macros, seeds, drivers))
         gaps.append(check_power(data, macros, lef))
     sites = place(snapshots, seeds, sizes[BUFFER][0])
     log = (stages[-1] / "openroad-resizertimingpostgrt.log").read_text()

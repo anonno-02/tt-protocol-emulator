@@ -130,11 +130,15 @@ TRACE_MEMORIES = ("event_recorder.memory", "waveform_recorder.memory")
 TRACE_X = {"baseline": 1217.28, "right-edge": 1304.64}
 
 
+PINNED_SITES = Path(__file__).with_name("right-edge-sites.json")
+
+
 def buffer_seeds(layout):
     """Starting points only. The 13 recorder sites follow the corresponding SRAM."""
     sites = {**H7_BUFFER_SITES, **H7_SIGNOFF_BUFFER_SITES}
     shift = TRACE_X[layout] - TRACE_X["baseline"]
-    return {target: [round(x + shift, 2), y] if target.split("/")[0] in TRACE_MEMORIES else [x, y]
+    return {("fanout788/X" if layout == "right-edge" and target == "fanout784/X" else target):
+            [round(x + shift, 2), y] if target.split("/")[0] in TRACE_MEMORIES else [x, y]
             for target, (x, y) in sites.items()}
 
 
@@ -149,6 +153,12 @@ def reviewed_sites(path, layout):
             and report["seeds"] == expected and report["sites"].keys() == expected.keys()):
         raise ValueError("Diagnostic did not qualify this revision, branch and SRAM layout")
     sites = report["sites"]
+    return validate_sites(sites, expected)
+
+
+def validate_sites(sites, expected):
+    if sites.keys() != expected.keys():
+        raise ValueError("Buffer target inventory mismatch")
     occupied = set()
     for target, (x, y) in sites.items():
         col, row = round(x / 0.48), round(y / 3.78)
@@ -180,11 +190,11 @@ def main():
         if (args.clock != 60 or args.memory != "sram" or args.event_only
                 or args.waveform_only or args.without_event):
             parser.error("Right-edge requires the 60 MHz dual-recorder SRAM build")
-        if not args.global_route and not args.audit:
-            parser.error("Run and review the right-edge global-route diagnostic first")
     if args.audit and (args.global_route or args.layout != "right-edge"):
         parser.error("--audit applies only to a right-edge full build")
     sites = reviewed_sites(args.audit, args.layout) if args.audit else buffer_seeds(args.layout)
+    if args.layout == "right-edge" and not args.global_route and not args.audit:
+        sites = validate_sites(json.loads(PINNED_SITES.read_text())["sites"], sites)
     if args.event_only and (args.waveform_only or args.without_event):
         parser.error("Select a single physical recorder configuration")
     config_path = Path("src/config.json")

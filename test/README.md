@@ -11,7 +11,7 @@
 | Assembler and host frame validation | 9/9 passed |
 | V1.0 study and trace decoder tests | 16/16 passed |
 | V0.5 frozen SRAM layout at 60 MHz | GDS and precheck passed; see [corner results](#framed-buffered-rtl-freeze-at-60-mhz) |
-| V1.0 H7 right-edge candidate | Local geometry checked. Awaiting the [60 MHz diagnostic and buffer review](#h7-candidate-runs). |
+| V1.0 H7 right-edge candidate | 75 audited placements ready for [full GDS](#h7-candidate-runs). |
 | V1.0 H7 75-buffer candidate | Local configuration verified. Full GDS, precheck and gate-level results pending. [Candidate and reproducibility](../docs/v1-area-budget.md#h7-75-buffer-candidate) |
 | V1.0 H7 73-buffer build | GDS, 10/10 prechecks and 141/141 gate-level tests passed at 60 MHz. Setup, hold and slew pass at all corners. Two capacitance violations remain per corner. [H7 results](../docs/v1-area-budget.md#h7-73-buffer-signoff-run-at-60-mhz) |
 | V1.0 H6 global-route physical review | Four SRAMs; typical setup +5.105 ns and hold +0.261 ns; zero overflow; 17 instruction SRAM input slew violations. [Measured results](../docs/v1-area-budget.md#h6-physical-feasibility-at-60-mhz) |
@@ -607,7 +607,7 @@ For a manual run, open **Actions → gds → Run workflow** and select the branc
 | Input | Choices | Default |
 | --- | --- | --- |
 | `layout` | `baseline` or `right-edge` | `baseline` |
-| `diagnostic_run_id` | Reviewed right-edge diagnostic run ID from the URL, required only for right-edge full | Blank |
+| `diagnostic_run_id` | Reviewed right-edge diagnostic run ID from the URL, optional override for right-edge full | Blank |
 | `clock_mhz` | `60`, `48`, or `20` MHz | `60` |
 | `flow` | `full` for GDS and follow-on checks, or `global-route` for routing congestion and estimated timing | `full` |
 | `instruction_memory` | `sram` for the IHP macro, or `flops` for flip-flop memory | `sram` |
@@ -617,30 +617,15 @@ The auto toolchain selects LibreLane `3.1.0.dev4` for SRAM and `3.1.0rc1` for fl
 
 ### H7 candidate runs
 
-Push `codex/v1-hardware` once. Use the [gds workflow](https://github.com/anonno-02/tt-protocol-emulator/actions/workflows/gds.yaml) on that branch for each row. Keep the same commit, `clock_mhz=60`, `instruction_memory=sram` and `librelane_version=3.1.0.dev4`. The development branch push runs RTL and docs. Only a push to `main` automatically starts baseline GDS.
+Push `codex/v1-hardware` and manually launch two **full** GDS workflows on that branch. Select `baseline` for one and `right-edge` for the other. Use 60 MHz, SRAM, LibreLane 3.1.0.dev4 and an empty diagnostic run ID for both.
 
-| Purpose | `layout` | `flow` | `diagnostic_run_id` |
-| --- | --- | --- | --- |
-| First run, measure the new placement | `right-edge` | `global-route` | Blank |
-| Reference full suite | `baseline` | `full` | Blank |
-| New placement full suite, after review | `right-edge` | `full` | Numeric ID of the diagnostic |
-
-If the UI omits the new fields, the equivalent first dispatch with GitHub CLI is below. Use one launch method only.
-
-```powershell
-gh workflow run gds.yaml --ref codex/v1-hardware -f layout=right-edge -f flow=global-route -f clock_mhz=60 -f instruction_memory=sram -f librelane_version=3.1.0.dev4
-```
-
-**Stop after the diagnostic.** The run omits fixed ECO insertion. Review the job summary and `right-edge-buffer-audit/buffer-audit.json`. Use the digits after `/actions/runs/` in the URL for the run ID. Verify all 75 proposed sites, the three standard-cell driver identities, both new capacitance repairs, all 176 SRAM inputs, stripe coverage, zero placement violations and overflow, and typical setup and hold. Inspect fanout, capacitance and slew findings in the reports. Every failing slew target needs a proposed repair. A successful diagnostic only establishes that the placement can proceed to review. Fast and slow results at this stage can be inherited from an earlier step.
-
-If the audit blocks, inspect the saved diagnostic reports before spending another run. To replay locally, extract the diagnostic archive and point the script at its directory containing `resolved.json`. Pass matching standard-cell and SRAM LEFs from the recorded PDK revision.
+The right-edge full build reads the 75 reviewed coordinates from [the placement manifest](../.github/scripts/right-edge-sites.json). Its source is [diagnostic 51564284122](https://github.com/anonno-02/tt-protocol-emulator/actions/runs/51564284122). Global routing completed and the original audit stopped on a renamed driver. Offline replay verified the corrected target and all placements against both DEF snapshots. The manifest records the source commit, artifact ID and archive SHA-256. For reproduction, extract that archive and run the following with the matching standard-cell and SRAM LEFs.
 
 ```sh
-python tools/test_hardening.py
 python .github/scripts/audit-buffers.py DIRECTORY --layout right-edge --cell-lef CELL.lef --macro-lef SRAM.lef
 ```
 
-**Full suites.** Launch each full build separately. The right-edge build checks the successful manual diagnostic, repository, branch, commit, layout, run ID and site inventory before using its placements. The baseline retains the original 75 targets and coordinates. Both use a 2.5 ns setup repair margin after global routing. Check that each final netlist retains all 75 connections and that all four SRAMs have power. Review extracted three-corner timing, slew, capacitance, fanout, routing, DRC, antenna, LVS, IR drop, precheck and all 141 gate-level cases against the [freeze checklist](../docs/v1-plan.md#freeze-checklist). No automatic promotion or freeze occurs.
+Compare the resulting `buffer-audit.json` sites with the manifest. Each full workflow runs GDS, precheck and gate-level tests. Review all three extracted corners and all 141 gate-level cases before freezing.
 
 ### Local memory and gate-level tests
 

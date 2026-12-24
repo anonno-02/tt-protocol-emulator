@@ -1,0 +1,308 @@
+{
+  "run_id": "51564284122",
+  "artifact_id": "17759916540",
+  "archive_sha256": "be5e061e959fd51df7e89c45c90449b4b6feb1cab5ff7caf010c6bac32fa3cb5",
+  "diagnostic_commit": "6efe4fb92b6da0260a761679b28c44929abe18ed",
+  "sites": {
+    "engine.imem/A_ADDR[6]": [
+      190.08,
+      139.86
+    ],
+    "engine.imem/A_ADDR[7]": [
+      191.04,
+      143.64
+    ],
+    "engine.imem/A_DIN[22]": [
+      312.0,
+      139.86
+    ],
+    "engine.imem/A_DIN[23]": [
+      323.52,
+      139.86
+    ],
+    "engine.imem/A_WEN": [
+      206.88,
+      147.42
+    ],
+    "engine.imem/A_DOUT[10]": [
+      123.36,
+      143.64
+    ],
+    "engine.imem/A_REN": [
+      202.56,
+      143.64
+    ],
+    "event_recorder.memory/A_DIN[0]": [
+      1281.6,
+      139.86
+    ],
+    "event_recorder.memory/A_DIN[1]": [
+      1334.4,
+      154.98
+    ],
+    "event_recorder.memory/A_DIN[2]": [
+      1344.48,
+      151.2
+    ],
+    "event_recorder.memory/A_DIN[3]": [
+      1356.0,
+      143.64
+    ],
+    "event_recorder.memory/A_DIN[4]": [
+      1353.12,
+      147.42
+    ],
+    "event_recorder.memory/A_DIN[5]": [
+      1361.28,
+      139.86
+    ],
+    "event_recorder.memory/A_DIN[7]": [
+      1383.84,
+      139.86
+    ],
+    "waveform_recorder.memory/A_DIN[28]": [
+      1680.96,
+      510.3
+    ],
+    "waveform_recorder.memory/A_DIN[4]": [
+      1349.76,
+      510.3
+    ],
+    "waveform_recorder.memory/A_DIN[5]": [
+      1361.28,
+      510.3
+    ],
+    "waveform_recorder.memory/A_DIN[6]": [
+      1372.32,
+      510.3
+    ],
+    "waveform_recorder.memory/A_DIN[7]": [
+      1383.84,
+      510.3
+    ],
+    "engine_b.imem/A_DOUT[22]": [
+      989.76,
+      162.54
+    ],
+    "engine.imem/A_ADDR[2]": [
+      204.0,
+      139.86
+    ],
+    "engine.imem/A_ADDR[3]": [
+      208.8,
+      143.64
+    ],
+    "engine.imem/A_ADDR[5]": [
+      214.08,
+      139.86
+    ],
+    "engine.imem/A_DIN[10]": [
+      113.76,
+      139.86
+    ],
+    "engine.imem/A_DIN[11]": [
+      124.8,
+      139.86
+    ],
+    "engine.imem/A_DIN[12]": [
+      135.84,
+      139.86
+    ],
+    "engine.imem/A_DIN[13]": [
+      145.92,
+      139.86
+    ],
+    "engine.imem/A_DIN[14]": [
+      158.4,
+      139.86
+    ],
+    "engine.imem/A_DIN[15]": [
+      168.48,
+      139.86
+    ],
+    "engine.imem/A_DIN[16]": [
+      242.4,
+      139.86
+    ],
+    "engine.imem/A_DIN[17]": [
+      253.44,
+      139.86
+    ],
+    "engine.imem/A_DIN[18]": [
+      264.96,
+      139.86
+    ],
+    "engine.imem/A_DIN[19]": [
+      282.24,
+      139.86
+    ],
+    "engine.imem/A_DIN[20]": [
+      293.28,
+      139.86
+    ],
+    "engine.imem/A_DIN[21]": [
+      320.64,
+      143.64
+    ],
+    "engine.imem/A_DIN[24]": [
+      332.16,
+      139.86
+    ],
+    "engine.imem/A_DIN[25]": [
+      343.68,
+      139.86
+    ],
+    "engine.imem/A_DIN[26]": [
+      354.72,
+      139.86
+    ],
+    "engine.imem/A_DIN[27]": [
+      366.24,
+      139.86
+    ],
+    "engine.imem/A_DIN[28]": [
+      373.92,
+      139.86
+    ],
+    "engine.imem/A_DIN[29]": [
+      395.52,
+      143.64
+    ],
+    "engine.imem/A_DIN[30]": [
+      404.64,
+      143.64
+    ],
+    "engine.imem/A_DIN[31]": [
+      412.32,
+      136.08
+    ],
+    "engine.imem/A_DIN[8]": [
+      89.76,
+      139.86
+    ],
+    "engine.imem/A_DIN[9]": [
+      101.28,
+      139.86
+    ],
+    "engine_b.imem/A_DIN[10]": [
+      791.04,
+      139.86
+    ],
+    "engine_b.imem/A_DIN[11]": [
+      798.72,
+      139.86
+    ],
+    "engine_b.imem/A_DIN[12]": [
+      811.68,
+      139.86
+    ],
+    "engine_b.imem/A_DIN[13]": [
+      826.08,
+      139.86
+    ],
+    "engine_b.imem/A_DIN[14]": [
+      836.16,
+      139.86
+    ],
+    "engine_b.imem/A_DIN[15]": [
+      844.32,
+      139.86
+    ],
+    "engine_b.imem/A_DIN[16]": [
+      916.8,
+      139.86
+    ],
+    "engine_b.imem/A_DIN[17]": [
+      932.16,
+      139.86
+    ],
+    "engine_b.imem/A_DIN[18]": [
+      946.08,
+      139.86
+    ],
+    "engine_b.imem/A_DIN[19]": [
+      952.32,
+      139.86
+    ],
+    "engine_b.imem/A_DIN[20]": [
+      979.2,
+      143.64
+    ],
+    "engine_b.imem/A_DIN[21]": [
+      990.72,
+      139.86
+    ],
+    "engine_b.imem/A_DIN[22]": [
+      985.92,
+      151.2
+    ],
+    "engine_b.imem/A_DIN[23]": [
+      998.88,
+      139.86
+    ],
+    "engine_b.imem/A_DIN[24]": [
+      1006.56,
+      139.86
+    ],
+    "engine_b.imem/A_DIN[25]": [
+      1016.64,
+      139.86
+    ],
+    "engine_b.imem/A_DIN[26]": [
+      1029.12,
+      139.86
+    ],
+    "engine_b.imem/A_DIN[27]": [
+      1040.64,
+      139.86
+    ],
+    "engine_b.imem/A_DIN[28]": [
+      1050.24,
+      139.86
+    ],
+    "engine_b.imem/A_DIN[29]": [
+      1062.72,
+      143.64
+    ],
+    "engine_b.imem/A_DIN[30]": [
+      1074.24,
+      147.42
+    ],
+    "engine_b.imem/A_DIN[31]": [
+      1089.12,
+      139.86
+    ],
+    "engine_b.imem/A_DIN[8]": [
+      765.6,
+      139.86
+    ],
+    "engine_b.imem/A_DIN[9]": [
+      775.68,
+      139.86
+    ],
+    "engine_b.imem/A_WEN": [
+      871.2,
+      139.86
+    ],
+    "_20046_/Y": [
+      918.72,
+      340.2
+    ],
+    "engine_b.imem/A_DOUT[20]": [
+      907.2,
+      143.64
+    ],
+    "event_recorder.memory/A_DIN[6]": [
+      1374.72,
+      143.64
+    ],
+    "fanout788/X": [
+      1322.88,
+      260.82
+    ],
+    "_17816_/X": [
+      1167.84,
+      147.42
+    ]
+  }
+}

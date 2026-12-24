@@ -63,14 +63,22 @@ class HardeningTests(unittest.TestCase):
             else:
                 self.assertEqual(position, old)
         self.assertEqual([b["target"] for b in full["INSERT_ECO_BUFFERS"]],
-                         [b["target"] for b in base["INSERT_ECO_BUFFERS"]])
+                         [b["target"].replace("fanout784/X", "fanout788/X") for b in base["INSERT_ECO_BUFFERS"]])
         for item in full["INSERT_ECO_BUFFERS"]:
             self.assertEqual(item["placement"], report["sites"][item["target"]])
         seeds = build["buffer_seeds"]("baseline")
-        self.assertEqual(sum(v != report["seeds"][k] for k, v in seeds.items()), 13)
+        self.assertEqual(sum(v != report["seeds"][k.replace("fanout784/X", "fanout788/X")] for k, v in seeds.items()), 13)
+
+    def test_pinned_full_build(self):
+        buffers = self.config("--layout", "right-edge")["INSERT_ECO_BUFFERS"]
+        sites = {b["target"]: b["placement"] for b in buffers}
+        self.assertEqual(len(sites), 75)
+        self.assertEqual(sites, json.loads(build["PINNED_SITES"].read_text())["sites"])
+        self.assertEqual(sites["fanout788/X"], [1322.88, 260.82])
+        self.assertNotIn("fanout784/X", sites)
 
     def test_reject_wrong_inputs(self):
-        for args in ((), ("--memory", "flops", "--global-route"), ("--clock", "48", "--global-route"),
+        for args in (("--memory", "flops", "--global-route"), ("--clock", "48", "--global-route"),
                      ("--event-only", "--global-route"), ("--without-event", "--global-route")):
             with self.subTest(args=args), self.assertRaises(SystemExit):
                 self.config("--layout", "right-edge", *args)
