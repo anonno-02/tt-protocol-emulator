@@ -339,6 +339,27 @@ The proposed local repair set adds 18 output/input buffers to the previous 55. T
 
 The actual generated `final/nl` netlist passed three local cocotb smoke cases using the same gate simulation models: legacy timed instructions, simultaneous dual capture and interleaved readback/reset. Full gate-level regression is still required. The [full reports](https://github.com/anonno-02/tt-protocol-emulator/actions/runs/51312779643/artifacts/17656885060) and [extracted STA / IR subset](https://github.com/anonno-02/tt-protocol-emulator/actions/runs/51312779643/artifacts/17654948274) are stored in `test/sim_build/v1-h7-corrected/` along with the proposed sites, review JSON, local KLayout report `local-cmos5l-drc.lyrdb` and three gate-level smoke test results. Keep H7 open until the corrected physical candidate has positive setup and hold slack, zero slew violations across all corners, reviewed capacitance and fanout findings, and complete precheck and gate-level evidence.
 
+### H7 73-buffer signoff run at 60 MHz
+
+[Run 51322551305](https://github.com/anonno-02/tt-protocol-emulator/actions/runs/51322551305) built the exact published commit `140aca94206fb9eafc864aa5c8a9d0f0262e5801` with four SRAMs, a 16.666667 ns period, 73 ECO buffers, a 2.5 ns post-global-route setup repair margin, LibreLane 3.1.0.dev4 and PDK `89d42ee6d2fd9b50b86a1aada6fee6673c3e6008`. The submission netlist contains 73 ECO buffer instances, and the final routed DEF confirms all 73 distinct target connections. GDS, all ten Tiny Tapeout prechecks and all 141 gate-level cases passed. Both gate-level XML archives match the complete inventory with zero failures, skips, missing cases or duplicates.
+
+| Extracted corner | Worst setup (ns) | Worst hold (ns) | Setup / hold TNS (ns) | Slew violations | Capacitance violations | Fanout findings |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Fast | +8.162937 | +0.110334 | 0 / 0 | 0 | 2 | 181 |
+| Typical | +5.499901 | +0.300298 | 0 / 0 | 0 | 2 | 181 |
+| Slow | +0.081990 | +0.624279 | 0 / 0 | 0 | 2 | 181 |
+
+All 176 SRAM inputs were reported per corner. Slow-corner maximum slew was 0.282835 ns on engine A, 0.400149 ns on engine B, 0.463875 ns on the event recorder and 0.433148 ns on the waveform recorder. The final layout has 377,522 µm² of standard cells and 197,954 µm² of SRAM. Global-route overflow, final routing DRC, antenna findings, critical disconnected pins and LVS errors were all zero. The routed power check verified all 12 terminals on the four SRAMs and connectivity on both supply nets. Typical static IR drop was 0.222 mV on VPWR and 0.194 mV on VGND using the default source model.
+
+| Remaining capacitance finding | Limit (fF) | Fast (fF) | Typical (fF) | Slow (fF) |
+| --- | ---: | ---: | ---: | ---: |
+| `engine_b.imem/A_DOUT[22]` | 64.000 | 67.557 | 67.329 | 67.147 |
+| `_17816_/X` (`sg13cmos5l_buf_1`) | 300.000 | 308.109 | 307.583 | 307.458 |
+
+Each corner also reports 172 clock-leaf and nine other fanout findings. The build reports capacitance as a warning, which explains the successful GitHub result. The remaining SRAM limit exceedance and buffer load have no approved exception. Keep H7 open and preserve the successful artifacts. A placement audit found provisional legal `buf_8` origins at (989.76, 162.54) µm for the SRAM output and (519.84, 158.76) µm for the standard-cell driver. These sites are free in both pre-ECO and detailed-route placements and avoid the 73 reserved sites. The study is recorded in `cap-repair-site-study.json`. A new extracted run would be needed to verify capacitance and preserve the +0.082 ns slow setup margin. Recheck capacitance, fanout, timing and all release gates on the resulting layout before freezing.
+
+[Final reports](https://github.com/anonno-02/tt-protocol-emulator/actions/runs/51322551305/artifacts/17661301829) · [GDS and netlist](https://github.com/anonno-02/tt-protocol-emulator/actions/runs/51322551305/artifacts/17659649610) · [Precheck](https://github.com/anonno-02/tt-protocol-emulator/actions/runs/51322551305/artifacts/17662438987) · [Gate-level results](https://github.com/anonno-02/tt-protocol-emulator/actions/runs/51322551305/artifacts/17682127075). Local evidence is in `test/sim_build/v1-h7-73-buffer/`.
+
 Row use counts standard cells against the placement rows left after SRAM clearance. Core use includes the physical macro area. The [60% placement target](../src/config.json) is a planning reference. It does not establish that the layout routes or meets timing.
 
 | Budget item | Standard | Adverse |
